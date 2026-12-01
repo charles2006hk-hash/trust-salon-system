@@ -10,6 +10,28 @@ import { Toaster, toast } from 'react-hot-toast';
 // 防止浮點數運算誤差的金額四捨五入工具
 const roundMoney = (val) => Math.round((Number(val) || 0) * 100) / 100;
 
+// 初始化並校準會員的分店子錢包（向下相容舊會員與手動調整）
+const normalizeBranchBalances = (userData, fallbackBranch) => {
+  const totalBal = roundMoney(userData.tDollarBalance || 0);
+  let bb = {};
+  Object.entries(userData.branchBalances || {}).forEach(([b, v]) => {
+    const num = roundMoney(v);
+    if (num > 0) bb[b] = num;
+  });
+
+  const originBranch = (userData.branch && userData.branch !== 'ALL') ? userData.branch : fallbackBranch;
+  const currentSum = roundMoney(Object.values(bb).reduce((acc, v) => acc + v, 0));
+
+  if (Object.keys(bb).length === 0 && totalBal > 0) {
+    bb[originBranch] = totalBal;
+  } else if (currentSum !== totalBal) {
+    // 若總額與子錢包加總有落差（例如舊版手動調整），自動補齊至原開戶店
+    const diff = roundMoney(totalBal - currentSum);
+    bb[originBranch] = Math.max(0, roundMoney((bb[originBranch] || 0) + diff));
+  }
+  return bb;
+};
+
 export default function SmartPOS() {
   const router = useRouter();
   const [currentUserRole, setCurrentUserRole] = useState(null);
@@ -115,7 +137,6 @@ export default function SmartPOS() {
       setShowBranchModal(true);
     }
 
-    // 抓取 users 表中「已停用」的員工名單 (低消耗查詢，只抓員工)
     let suspendedNames = [];
     try {
         const staffQ = query(collection(db, 'users'), where('role', 'in', ['staff', 'manager', 'admin']));
@@ -128,7 +149,6 @@ export default function SmartPOS() {
         console.error(e); 
     }
 
-    // 過濾掉被停用的員工，使其不在前台顯示，但保留過去歷史紀錄的完整性
     const activeStaff = sSnap.docs.map(d => d.data()).filter(s => !suspendedNames.includes(s.name));
     setRawStaff(activeStaff);
 
@@ -353,7 +373,18 @@ export default function SmartPOS() {
 
           let finalTDollarBal = roundMoney(currentData.tDollarBalance || 0);
           let finalPointsBal = roundMoney(currentData.points || 0);
+          let branchBalances = normalizeBranchBalances(currentData, currentBranch);
           let userUpdatePayload = {};
+
+          // 規則 1：建立扣款優先順序 [原開戶店(若非本店) -> 其他分店 -> 消費本店]
+          const originBranch = (currentData.branch && currentData.branch !== 'ALL') ? currentData.branch : currentBranch;
+          const otherBranches = Object.keys(branchBalances)
+            .filter(b => b !== currentBranch && b !== originBranch)
+            .sort((a, b) => a.localeCompare(b, 'zh-HK'));
+          const deductOrder = [];
+          if (originBranch !== currentBranch) deductOrder.push(originBranch);
+          deductOrder.push(...otherBranches);
+          deductOrder.push(currentBranch);
 
           if (finalCashToPay > 0) {
             if (checkoutPaymentMethod === 't_dollar') {
@@ -394,15 +425,35 @@ export default function SmartPOS() {
              userUpdatePayload.packageBalances = newPackageBalances;
           }
 
-          if (Object.keys(userUpdatePayload).length > 0) {
-             tx.update(userRef, userUpdatePayload);
-          }
+          // 逐項扣除分店子錢包並記錄 deductedBreakdown
+          let remainingPointsToApply = pointsDeducted;
 
-          // 同步寫入 balanceAfter 與 operatorName 供會員紀錄詳情頁稽核
           cart.forEach(item => {
              const newTxRef = doc(collection(db, "transactions"));
              if (item.type === 'pay') {
                const isCashPayment = checkoutPaymentMethod === 'cash' && finalCashToPay > 0;
+               let itemBreakdown = {};
+
+               if (!isCashPayment && finalCashToPay > 0) {
+                 let needToDeduct = roundMoney(item.finalPrice);
+                 if (remainingPointsToApply > 0) {
+                   const ptsUsed = Math.min(needToDeduct, remainingPointsToApply);
+                   needToDeduct = roundMoney(needToDeduct - ptsUsed);
+                   remainingPointsToApply = roundMoney(remainingPointsToApply - ptsUsed);
+                 }
+
+                 for (const b of deductOrder) {
+                   if (needToDeduct <= 0) break;
+                   const avail = roundMoney(branchBalances[b] || 0);
+                   if (avail > 0) {
+                     const take = Math.min(avail, needToDeduct);
+                     branchBalances[b] = roundMoney(avail - take);
+                     itemBreakdown[b] = roundMoney((itemBreakdown[b] || 0) + take);
+                     needToDeduct = roundMoney(needToDeduct - take);
+                   }
+                 }
+               }
+
                tx.set(newTxRef, {
                  branch: currentBranch,
                  userId: userRef.id,
@@ -413,6 +464,7 @@ export default function SmartPOS() {
                  service: item.name,
                  stylist: item.stylist,
                  type: isCashPayment ? "member_cash" : "deduct",
+                 ...(Object.keys(itemBreakdown).length > 0 ? { deductedBreakdown: itemBreakdown } : {}),
                  balanceAfter: finalTDollarBal,
                  operatorName: operator,
                  timestamp: finalTimestamp,
@@ -448,6 +500,29 @@ export default function SmartPOS() {
                });
              }
           });
+
+          if (checkoutPaymentMethod === 't_dollar' && finalCashToPay > 0) {
+            userUpdatePayload.branchBalances = branchBalances;
+
+            // 🚀 自動轉移會籍邏輯：若原歸屬門店餘額已歸零，自動轉移至尚有餘額的分店
+            const currentOrigin = currentData.branch;
+            if (currentOrigin && currentOrigin !== 'ALL' && roundMoney(branchBalances[currentOrigin] || 0) <= 0) {
+              if (roundMoney(branchBalances[currentBranch] || 0) > 0) {
+                // 優先轉移至當前消費分店
+                userUpdatePayload.branch = currentBranch;
+              } else {
+                // 若當前消費分店也無餘額，則轉移至第一個仍有餘額的分店
+                const nextActiveBranch = Object.keys(branchBalances).find(b => roundMoney(branchBalances[b]) > 0);
+                if (nextActiveBranch) {
+                  userUpdatePayload.branch = nextActiveBranch;
+                }
+              }
+            }
+          }
+
+          if (Object.keys(userUpdatePayload).length > 0) {
+             tx.update(userRef, userUpdatePayload);
+          }
           
           if (pointsDeducted > 0) {
              tx.set(doc(collection(db, "transactions")), {
@@ -575,12 +650,34 @@ export default function SmartPOS() {
 
         await runTransaction(db, async (transaction) => {
           const userDoc = await transaction.get(userRef);
-          const newBalance = roundMoney((userDoc.data().tDollarBalance || 0) + paidHKD);
-          const newPoints = roundMoney((userDoc.data().points || 0) + paidHKD + upgradeBonus);
-          let newPackageBalances = userDoc.data().packageBalances || {};
+          const uData = userDoc.data();
+          const newBalance = roundMoney((uData.tDollarBalance || 0) + paidHKD);
+          const newPoints = roundMoney((uData.points || 0) + paidHKD + upgradeBonus);
+          let newPackageBalances = uData.packageBalances || {};
           if (giftPkgGrids > 0) newPackageBalances = { ...newPackageBalances, [giftPkgName]: (newPackageBalances[giftPkgName] || 0) + giftPkgGrids };
 
-          transaction.update(userRef, { tDollarBalance: newBalance, points: newPoints, totalTopUp: newTotalTopUp, tier: newTier.name, discount: newTier.discount, tDollarExpiry: newExpiry, packageBalances: newPackageBalances, status: 'active' });
+          // 同步更新分店子錢包：儲值歸入當前收款分店
+          let branchBalances = normalizeBranchBalances(uData, currentBranch);
+          branchBalances[currentBranch] = roundMoney((branchBalances[currentBranch] || 0) + paidHKD);
+
+          // 🚀 自動轉移會籍邏輯：若原歸屬門店已無餘額，儲值後直接將會員歸屬轉為當前儲值門店
+          let updatedBranch = uData.branch || currentBranch;
+          if (updatedBranch !== 'ALL' && roundMoney(branchBalances[updatedBranch] || 0) <= 0) {
+            updatedBranch = currentBranch;
+          }
+
+          transaction.update(userRef, {
+            tDollarBalance: newBalance,
+            branchBalances: branchBalances,
+            branch: updatedBranch, // 自動寫入最新歸屬分店
+            points: newPoints,
+            totalTopUp: newTotalTopUp,
+            tier: newTier.name,
+            discount: newTier.discount,
+            tDollarExpiry: newExpiry,
+            packageBalances: newPackageBalances,
+            status: 'active'
+          });
           transaction.set(doc(collection(db, "transactions")), {
             branch: currentBranch,
             userId: topUpUser.id,
