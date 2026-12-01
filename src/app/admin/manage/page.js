@@ -2,10 +2,13 @@
 
 import { useState, useEffect } from 'react';
 import { db, auth } from '@/lib/firebase';
-import { collection, addDoc, getDocs, deleteDoc, doc, updateDoc, setDoc, getDoc, runTransaction, query, where } from 'firebase/firestore'; 
+import { collection, addDoc, getDocs, deleteDoc, doc, updateDoc, setDoc, getDoc, runTransaction, query, where, writeBatch } from 'firebase/firestore'; 
 import { onAuthStateChanged } from 'firebase/auth';
 import { useRouter } from 'next/navigation';
 import { Toaster, toast } from 'react-hot-toast';
+
+// 防止浮點數運算誤差的數值四捨五入工具
+const roundMoney = (val) => Math.round((Number(val) || 0) * 100) / 100;
 
 const PREFERRED_ORDER = ['R1', 'R2', 'R3', 'R4', 'R5', 'W1', 'W2', 'W3', 'W4', 'W5', 'P1', 'P2', 'P3', 'P4', 'P5', 'SCALP', 'SCALP_PROD'];
 
@@ -50,9 +53,16 @@ export default function AdminManagePage() {
   const [newLabelCode, setNewLabelCode] = useState('');
   const [newLabelName, setNewLabelName] = useState('');
 
+  // 舊制套票盤點狀態
   const [anomalyList, setAnomalyList] = useState([]);
   const [scanning, setScanning] = useState(false);
   const [fixPackageId, setFixPackageId] = useState('');
+
+  // T-Point 到期批量歸零工具狀態
+  const [pointCutoffDate, setPointCutoffDate] = useState('2026-12-01');
+  const [pointResetPreview, setPointResetPreview] = useState([]);
+  const [scanningPoints, setScanningPoints] = useState(false);
+  const [executingPointReset, setExecutingPointReset] = useState(false);
 
   const defaultLabels = {
     R1: 'R1 R CUT', R2: 'R2 R COLOR', R3: 'R3 R PERM', R4: 'R4 R TREATMENT',
@@ -86,7 +96,7 @@ export default function AdminManagePage() {
     commissions: JSON.parse(JSON.stringify({ ...defaultCommissions, bonusTier: { enabled: false, threshold: 3000, triggerCodes: [], bonusRules: defaultCommissions } })), 
     branch: '', phoneNumber: '+852', commissionLabels: defaultLabels,
     sortWeight: 0, isAssistant: false,
-    enableCrossBranch: true // 預設開啟跨店資金結算
+    enableCrossBranch: true
   };
   const [formData, setFormData] = useState(initialForm);
 
@@ -192,6 +202,185 @@ export default function AdminManagePage() {
     } catch (e) { toast.error("更新失敗", { id: toastId }); } finally { setLoading(false); }
   };
 
+  // ==============================================================
+  // 掃描並預覽：將指定日期（預設 2026-12-01）之前的舊 T-Point 歸零
+  // ==============================================================
+  const scanExpiredPoints = async () => {
+    if (!pointCutoffDate) return toast.error("請先選擇保留起算日期");
+    setScanningPoints(true);
+    setPointResetPreview([]);
+    try {
+      const cutoffISO = `${pointCutoffDate}T00:00:00`;
+
+      // 1. 撈取 cutoffDate 之後的交易，精準計算保留的積分（避免誤清 12 月新獲得的積分）
+      const qRecentTx = query(collection(db, 'transactions'), where('timestamp', '>=', cutoffISO));
+      const txSnap = await getDocs(qRecentTx);
+
+      const postCutoffDelta = {}; // { key: netEarnedPointsAfterCutoff }
+      const addDelta = (userId, phone, delta) => {
+        if (!delta) return;
+        const cleanPhone = phone ? phone.replace('+852', '') : '';
+        if (userId) postCutoffDelta[userId] = roundMoney((postCutoffDelta[userId] || 0) + delta);
+        if (cleanPhone) postCutoffDelta[`P_${cleanPhone}`] = roundMoney((postCutoffDelta[`P_${cleanPhone}`] || 0) + delta);
+      };
+
+      // 將同一時間戳記的結帳紀錄分組，精準還原現金結帳實付獲得的積分
+      const txByCheckout = {};
+      txSnap.docs.forEach(d => {
+        const tx = d.data();
+        const groupKey = `${tx.userId || tx.phoneNumber}_${tx.timestamp}`;
+        if (!txByCheckout[groupKey]) txByCheckout[groupKey] = [];
+        txByCheckout[groupKey].push(tx);
+      });
+
+      Object.values(txByCheckout).forEach(group => {
+        let cashPaidItemsTotal = 0;
+        let pointsDeductedInGroup = 0;
+        let sampleTx = group[0];
+
+        group.forEach(tx => {
+          if (tx.type === 'topup') {
+            addDelta(tx.userId, tx.phoneNumber, Number(tx.pointsAdded || 0));
+          } else if (tx.type === 'member_cash') {
+            cashPaidItemsTotal = roundMoney(cashPaidItemsTotal + Number(tx.amount || 0));
+          } else if (tx.type === 'deduct_points') {
+            pointsDeductedInGroup = roundMoney(pointsDeductedInGroup + Number(tx.pointsDeducted || 0));
+          } else if (tx.type === 'admin_adjustment') {
+            addDelta(tx.userId, tx.phoneNumber, Number(tx.pointsAdded || 0));
+          }
+        });
+
+        // 會員現金結帳時，實付現金部分 (扣除折抵積分後) 會 1:1 賺取新積分
+        if (cashPaidItemsTotal > 0) {
+          const earnedFromCash = Math.max(0, roundMoney(cashPaidItemsTotal - pointsDeductedInGroup));
+          addDelta(sampleTx.userId, sampleTx.phoneNumber, earnedFromCash);
+        }
+        if (pointsDeductedInGroup > 0) {
+          addDelta(sampleTx.userId, sampleTx.phoneNumber, -pointsDeductedInGroup);
+        }
+      });
+
+      // 2. 掃描所有會員帳戶
+      const usersSnap = await getDocs(collection(db, 'users'));
+      const previewList = [];
+
+      usersSnap.docs.forEach(d => {
+        const u = d.data();
+        if (u.role !== 'member') return;
+
+        const currentPts = roundMoney(u.points || 0);
+        if (currentPts <= 0) return;
+
+        const cleanPhone = u.phoneNumber ? u.phoneNumber.replace('+852', '') : '';
+        const netAfterCutoff = postCutoffDelta[d.id] !== undefined
+          ? postCutoffDelta[d.id]
+          : (cleanPhone && postCutoffDelta[`P_${cleanPhone}`] !== undefined ? postCutoffDelta[`P_${cleanPhone}`] : 0);
+
+        const keepPts = Math.min(currentPts, Math.max(0, roundMoney(netAfterCutoff)));
+        const deductPts = roundMoney(currentPts - keepPts);
+
+        if (deductPts > 0) {
+          previewList.push({
+            id: d.id,
+            name: u.name || '未命名客戶',
+            phoneNumber: u.phoneNumber || '無電話',
+            branch: u.branch || 'ALL',
+            tDollarBalance: roundMoney(u.tDollarBalance || 0),
+            currentPts,
+            keepPts,
+            deductPts
+          });
+        }
+      });
+
+      previewList.sort((a, b) => b.deductPts - a.deductPts);
+      setPointResetPreview(previewList);
+
+      if (previewList.length === 0) {
+        toast.success("掃描完成：沒有需要歸零的舊積分！");
+      } else {
+        const totalToClear = previewList.reduce((acc, item) => acc + item.deductPts, 0);
+        toast.success(`掃描完成：共 ${previewList.length} 位會員需清零，總計 ${totalToClear.toLocaleString()} PTS`);
+      }
+    } catch (e) {
+      console.error(e);
+      toast.error("掃描失敗：" + e.message);
+    } finally {
+      setScanningPoints(false);
+    }
+  };
+
+  // 執行批量歸零（支援超過 500 筆自動分批寫入）
+  const executePointReset = async () => {
+    if (currentAdminRole !== 'admin') return toast.error("⛔ 權限不足：僅限老闆操作");
+    if (pointResetPreview.length === 0) return;
+
+    const totalClearPts = Math.round(pointResetPreview.reduce((acc, item) => acc + item.deductPts, 0));
+    const isConfirm = window.confirm(
+      `⚠️ 批量積分歸零確認\n\n` +
+      `規則：保留 ${pointCutoffDate} 起新增積分，其餘（11月或之前）全部歸零。\n` +
+      `受影響會員數：${pointResetPreview.length} 位\n` +
+      `總計清零積分：${totalClearPts.toLocaleString()} PTS\n\n` +
+      `此操作無法一鍵還原，確定要執行嗎？`
+    );
+    if (!isConfirm) return;
+
+    setExecutingPointReset(true);
+    const toastId = toast.loading(`正在批量歸零 ${pointResetPreview.length} 位會員積分...`);
+
+    try {
+      // 每位會員需寫入 2 筆文件（update users + add transaction），故每批上限設為 200 人（400 writes < 500）
+      const chunkSize = 200;
+      const nowISO = new Date().toISOString();
+
+      for (let i = 0; i < pointResetPreview.length; i += chunkSize) {
+        const chunk = pointResetPreview.slice(i, i + chunkSize);
+        const batch = writeBatch(db);
+
+        chunk.forEach(member => {
+          const userRef = doc(db, 'users', member.id);
+          batch.update(userRef, { points: member.keepPts });
+
+          const txRef = doc(collection(db, 'transactions'));
+          batch.set(txRef, {
+            userId: member.id,
+            phoneNumber: member.phoneNumber || '未提供號碼',
+            branch: member.branch || 'ALL',
+            type: 'admin_adjustment',
+            pointsAdded: -member.deductPts,
+            tDollarAdded: 0,
+            balanceAfter: member.tDollarBalance,
+            adminId: auth.currentUser?.uid || 'system',
+            operatorName: 'Admin (系統批量結算)',
+            note: `${pointCutoffDate} 前舊積分到期歸零`,
+            timestamp: nowISO
+          });
+        });
+
+        await batch.commit();
+      }
+
+      // 寫入全域審計日誌
+      await addDoc(collection(db, 'audit_logs'), {
+        module: 'points_expiration',
+        action: 'batch_reset_expired_points',
+        cutoffDate: pointCutoffDate,
+        affectedMembersCount: pointResetPreview.length,
+        totalPointsCleared: totalClearPts,
+        timestamp: nowISO,
+        adminName: currentUserRole
+      });
+
+      toast.success(`✅ 批量歸零完成！已處理 ${pointResetPreview.length} 位會員，共清零 ${totalClearPts.toLocaleString()} PTS。`, { id: toastId, duration: 6000 });
+      setPointResetPreview([]);
+    } catch (e) {
+      console.error(e);
+      toast.error("批量歸零失敗：" + e.message, { id: toastId });
+    } finally {
+      setExecutingPointReset(false);
+    }
+  };
+
   const scanAnomalies = async () => {
     setScanning(true);
     try {
@@ -247,7 +436,7 @@ export default function AdminManagePage() {
             const uDoc = await tx.get(userRef);
             const currentData = uDoc.data();
             
-            let newBalance = Math.round(((Number(currentData.tDollarBalance) || 0) - deductAmt) * 100) / 100;
+            let newBalance = roundMoney((Number(currentData.tDollarBalance) || 0) - deductAmt);
             if (newBalance < 0) newBalance = 0; 
 
             let currentPkgs = currentData.packageBalances || {};
@@ -658,7 +847,83 @@ export default function AdminManagePage() {
                </div>
             ) : (
               activeTab === 'tools' ? (
-                <div className="space-y-6">
+                <div className="space-y-8">
+                   {/* ===================================================== */}
+                   {/* 工具 1：會員積分 (T-Point) 到期批量歸零 */}
+                   {/* ===================================================== */}
+                   <div className="bg-amber-900/10 border border-[#D4AF37]/30 p-6 rounded-2xl">
+                      <h3 className="text-[#D4AF37] font-bold mb-2 text-lg flex items-center gap-2">
+                        <i className="fa-solid fa-broom"></i> 會員積分 (T-Point) 到期批量歸零
+                      </h3>
+                      <p className="text-sm text-gray-400 mb-5 leading-relaxed">
+                        將指定日期<strong className="text-white">之前（例如 2026年11月或之前）</strong>累積的 T-Point 全部歸零，並自動保留該日期起新增的積分。
+                      </p>
+
+                      <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-4 mb-4">
+                        <div>
+                          <label className="text-[10px] text-[#D4AF37] font-bold uppercase tracking-widest block mb-1.5">
+                            保留積分起算日期（此日期之前的積分將歸零）
+                          </label>
+                          <input
+                            type="date"
+                            value={pointCutoffDate}
+                            onChange={(e) => { setPointCutoffDate(e.target.value); setPointResetPreview([]); }}
+                            className="bg-black border border-[#D4AF37]/40 p-3 rounded-xl text-white font-mono text-sm outline-none focus:border-[#D4AF37]"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={scanExpiredPoints}
+                          disabled={scanningPoints || executingPointReset}
+                          className="bg-[#D4AF37] hover:bg-yellow-500 text-black font-black py-3 px-6 rounded-xl transition-all shadow-lg flex items-center justify-center gap-2 text-xs uppercase tracking-widest disabled:opacity-50"
+                        >
+                          {scanningPoints ? <><i className="fa-solid fa-spinner fa-spin"></i> 正在計算積分明細...</> : <><i className="fa-solid fa-magnifying-glass"></i> 1. 掃描並預覽受影響會員</>}
+                        </button>
+                      </div>
+
+                      {pointResetPreview.length > 0 && (
+                        <div className="mt-6 bg-black/50 border border-white/10 p-5 rounded-2xl animate-fade-in">
+                          <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-4 pb-4 border-b border-white/10">
+                            <div>
+                              <p className="text-sm font-bold text-white">
+                                預覽結果：共 <span className="text-[#D4AF37] font-mono text-base">{pointResetPreview.length}</span> 位會員需歸零
+                              </p>
+                              <p className="text-xs text-gray-400 mt-0.5">
+                                預計總計清零：<span className="text-red-400 font-mono font-bold">{Math.round(pointResetPreview.reduce((s, x) => s + x.deductPts, 0)).toLocaleString()} PTS</span>
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={executePointReset}
+                              disabled={executingPointReset}
+                              className="bg-red-600 hover:bg-red-500 text-white font-black py-3 px-6 rounded-xl text-xs uppercase tracking-widest transition-all shadow-lg disabled:opacity-50"
+                            >
+                              {executingPointReset ? '正在執行批量歸零...' : '2. 確認執行批量歸零'}
+                            </button>
+                          </div>
+
+                          <div className="max-h-64 overflow-y-auto space-y-2 pr-1">
+                            {pointResetPreview.map(m => (
+                              <div key={m.id} className="bg-[#121212] px-4 py-3 rounded-xl border border-white/5 flex flex-wrap justify-between items-center gap-2 text-xs">
+                                <div>
+                                  <span className="text-white font-bold">{m.name}</span>
+                                  <span className="text-gray-500 font-mono ml-2">{m.phoneNumber}</span>
+                                </div>
+                                <div className="font-mono flex items-center gap-3">
+                                  <span className="text-gray-400">現有: {m.currentPts}</span>
+                                  <span className="text-red-400 font-bold">歸零: -{m.deductPts}</span>
+                                  <span className="text-green-400 font-bold">保留: {m.keepPts}</span>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                   </div>
+
+                   {/* ===================================================== */}
+                   {/* 工具 2：舊制套票異常客戶盤點 */}
+                   {/* ===================================================== */}
                    <div className="bg-blue-900/10 border border-blue-500/30 p-6 rounded-2xl">
                       <h3 className="text-blue-400 font-bold mb-2 text-lg"><i className="fa-solid fa-radar"></i> 舊制套票異常客戶盤點</h3>
                       <p className="text-sm text-gray-400 mb-6 leading-relaxed">
@@ -721,7 +986,6 @@ export default function AdminManagePage() {
                         <label className="text-sm font-bold text-[#D4AF37] uppercase tracking-widest">門店名稱</label>
                         <input type="text" className="w-full bg-gray-900 p-4 rounded-xl text-white outline-none focus:border-[#D4AF37]" value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} required placeholder="如：大埔店、樂富店" />
                       </div>
-                      {/* 跨店資金結算開關 */}
                       <div className="col-span-2 flex items-center gap-3 bg-gray-900 p-4 rounded-xl border border-white/5">
                         <input
                           type="checkbox"
