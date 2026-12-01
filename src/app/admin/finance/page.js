@@ -31,6 +31,7 @@ export default function FinancePage() {
   const [selectedDate, setSelectedDate] = useState(localDate);
   
   const [branches, setBranches] = useState([]);
+  const [crossBranchPool, setCrossBranchPool] = useState([]);
   const [selectedBranch, setSelectedBranch] = useState('ALL');
 
   const [transactions, setTransactions] = useState([]);
@@ -60,7 +61,6 @@ export default function FinancePage() {
     totalScalpProdRevenue: 0 
   });
 
-  // 動態多店跨店結算狀態（含各分店明細陣列）
   const [crossBranchMetrics, setCrossBranchMetrics] = useState({
     crossBranchIn: 0,
     crossBranchOut: 0,
@@ -129,10 +129,23 @@ export default function FinancePage() {
              let newTDollar = roundMoney(userData.tDollarBalance || 0);
              let newPoints = roundMoney(userData.points || 0);
              let newPkgs = { ...(userData.packageBalances || {}) };
+             let newBranchBalances = { ...(userData.branchBalances || {}) };
+             let branchBalancesChanged = false;
              let changed = false;
 
              if (tx.type === 'deduct') {
                  newTDollar = roundMoney(newTDollar + Number(tx.amount || 0));
+                 // 依扣款明細原路退回各分店子錢包
+                 if (tx.deductedBreakdown && Object.keys(tx.deductedBreakdown).length > 0) {
+                   Object.entries(tx.deductedBreakdown).forEach(([b, amt]) => {
+                     newBranchBalances[b] = roundMoney((newBranchBalances[b] || 0) + Number(amt || 0));
+                   });
+                   branchBalancesChanged = true;
+                 } else if (Object.keys(newBranchBalances).length > 0) {
+                   const originB = (userData.branch && userData.branch !== 'ALL') ? userData.branch : (tx.branch || 'ALL');
+                   newBranchBalances[originB] = roundMoney((newBranchBalances[originB] || 0) + Number(tx.amount || 0));
+                   branchBalancesChanged = true;
+                 }
                  changed = true;
              } else if (tx.type === 'deduct_points') {
                  newPoints = roundMoney(newPoints + Number(tx.pointsDeducted || 0));
@@ -146,6 +159,10 @@ export default function FinancePage() {
              } else if (tx.type === 'topup') {
                  newTDollar = Math.max(0, roundMoney(newTDollar - Number(tx.tDollarAdded || 0)));
                  newPoints = Math.max(0, roundMoney(newPoints - Number(tx.pointsAdded || 0)));
+                 if (tx.branch && Object.keys(newBranchBalances).length > 0) {
+                   newBranchBalances[tx.branch] = Math.max(0, roundMoney((newBranchBalances[tx.branch] || 0) - Number(tx.tDollarAdded || 0)));
+                   branchBalancesChanged = true;
+                 }
                  changed = true;
              } else if (tx.type === 'buy_package') {
                  const pkgName = tx.packageName;
@@ -165,7 +182,8 @@ export default function FinancePage() {
                  transaction.update(userRef, {
                      tDollarBalance: newTDollar,
                      points: newPoints,
-                     packageBalances: newPkgs
+                     packageBalances: newPkgs,
+                     ...(branchBalancesChanged ? { branchBalances: newBranchBalances } : {})
                  });
                  assetRefunded = true;
              }
@@ -317,7 +335,7 @@ export default function FinancePage() {
     if (transactions.length >= 0 && usersData.length >= 0 && staffConfig.length >= 0) {
       calculateData(); 
     }
-  }, [selectedBranch, branches, transactions, usersData, staffConfig, servicesData, packagesData, globalLabels]);
+  }, [selectedBranch, branches, crossBranchPool, transactions, usersData, staffConfig, servicesData, packagesData, globalLabels]);
 
   const fetchFinancialData = async () => {
     setLoading(true);
@@ -351,7 +369,9 @@ export default function FinancePage() {
       setPackagesData(pkSnap.docs.map(d => ({ id: d.id, ...d.data() })));
 
       const bSnap = await getDocs(collection(db, 'branches'));
-      setBranches(bSnap.docs.map(d => d.data().name).filter(Boolean));
+      const bDocs = bSnap.docs.map(d => d.data()).filter(b => b.name);
+      setBranches(bDocs.map(b => b.name));
+      setCrossBranchPool(bDocs.filter(b => b.enableCrossBranch !== false).map(b => b.name));
 
       const settingsSnap = await getDoc(doc(db, 'settings', 'global_config'));
       if (settingsSnap.exists() && settingsSnap.data().commissionLabels) {
@@ -386,7 +406,11 @@ export default function FinancePage() {
        const bal = roundMoney(u.tDollarBalance || 0);
        if (bal > 0) {
            totalSystemOutstanding = roundMoney(totalSystemOutstanding + bal);
-           if ((u.branch || 'ALL') === selectedBranch) {
+           // 優先讀取分店子錢包餘額；若為舊資料則沿用開戶門店
+           if (u.branchBalances && Object.keys(u.branchBalances).length > 0) {
+               const bBal = roundMoney(u.branchBalances[selectedBranch] || 0);
+               if (bBal > 0) currentBranchOutstanding = roundMoney(currentBranchOutstanding + bBal);
+           } else if ((u.branch || 'ALL') === selectedBranch) {
                currentBranchOutstanding = roundMoney(currentBranchOutstanding + bal);
            }
        }
@@ -413,38 +437,59 @@ export default function FinancePage() {
       }
     });
 
-    // 動態多店跨店結算：自動建立其餘 N-1 間門店明細（即使金額為 0 也保留顯示）
+    // 動態多店跨店結算：優先讀取 tx.deductedBreakdown（分店子錢包拆帳明細）
     if (selectedBranch !== 'ALL') {
-        const otherBranches = branches
-          .filter(b => b && b !== 'ALL' && b !== selectedBranch)
-          .sort((a, b) => a.localeCompare(b, 'zh-HK'));
+        const isCurrentBranchInPool = crossBranchPool.includes(selectedBranch);
+        const otherBranches = isCurrentBranchInPool
+          ? crossBranchPool
+              .filter(b => b && b !== 'ALL' && b !== selectedBranch)
+              .sort((a, b) => a.localeCompare(b, 'zh-HK'))
+          : [];
 
         otherBranches.forEach(b => {
           inMap[b] = 0;
           outMap[b] = 0;
         });
 
-        transactions.forEach(tx => {
-           if (tx.type !== 'deduct' && tx.type !== 'deduct_package') return;
-           const txAmount = roundMoney(tx.amount || 0);
-           if (txAmount <= 0) return;
+        if (isCurrentBranchInPool) {
+          transactions.forEach(tx => {
+             if (tx.type !== 'deduct' && tx.type !== 'deduct_package') return;
+             const txBranch = tx.branch || '未指定';
 
-           const customer = userMap[tx.phoneNumber];
-           if (!customer || !customer.branch || customer.branch === 'ALL') return; 
+             // 新版單據：直接依據 deductedBreakdown 精準拆帳
+             if (tx.deductedBreakdown && Object.keys(tx.deductedBreakdown).length > 0) {
+               Object.entries(tx.deductedBreakdown).forEach(([sourceBranch, rawAmt]) => {
+                 const amt = roundMoney(rawAmt || 0);
+                 if (amt <= 0) return;
 
-           const txBranch = tx.branch || '未指定';
-           
-           // 他店客 -> 來本店消費（他店補貼本店）
-           if (txBranch === selectedBranch && customer.branch !== selectedBranch) {
-               crossBranchIn = roundMoney(crossBranchIn + txAmount);
-               inMap[customer.branch] = roundMoney((inMap[customer.branch] || 0) + txAmount);
-           }
-           // 本店客 -> 去他店消費（本店應上繳他店）
-           else if (customer.branch === selectedBranch && txBranch !== selectedBranch) {
-               crossBranchOut = roundMoney(crossBranchOut + txAmount);
-               outMap[txBranch] = roundMoney((outMap[txBranch] || 0) + txAmount);
-           }
-        });
+                 if (txBranch === selectedBranch && sourceBranch !== selectedBranch && crossBranchPool.includes(sourceBranch)) {
+                   crossBranchIn = roundMoney(crossBranchIn + amt);
+                   inMap[sourceBranch] = roundMoney((inMap[sourceBranch] || 0) + amt);
+                 } else if (sourceBranch === selectedBranch && txBranch !== selectedBranch && crossBranchPool.includes(txBranch)) {
+                   crossBranchOut = roundMoney(crossBranchOut + amt);
+                   outMap[txBranch] = roundMoney((outMap[txBranch] || 0) + amt);
+                 }
+               });
+               return;
+             }
+
+             // 歷史舊單：向下相容，沿用開戶門店比對
+             const txAmount = roundMoney(tx.amount || 0);
+             if (txAmount <= 0) return;
+
+             const customer = userMap[tx.phoneNumber];
+             if (!customer || !customer.branch || customer.branch === 'ALL') return; 
+             
+             if (txBranch === selectedBranch && customer.branch !== selectedBranch && crossBranchPool.includes(customer.branch)) {
+                 crossBranchIn = roundMoney(crossBranchIn + txAmount);
+                 inMap[customer.branch] = roundMoney((inMap[customer.branch] || 0) + txAmount);
+             }
+             else if (customer.branch === selectedBranch && txBranch !== selectedBranch && crossBranchPool.includes(txBranch)) {
+                 crossBranchOut = roundMoney(crossBranchOut + txAmount);
+                 outMap[txBranch] = roundMoney((outMap[txBranch] || 0) + txAmount);
+             }
+          });
+        }
     }
 
     const serviceMap = {};
@@ -597,14 +642,14 @@ export default function FinancePage() {
       if (selectedBranch === 'ALL') {
           csvContent += `系統全線總未消費餘額 (總負債),$${metrics.outstandingTDollar}\n`;
       } else {
-          csvContent += `${selectedBranch} 開戶客未消費餘額 (分店負債),$${metrics.branchOutstandingTDollar}\n`;
-          csvContent += `(跨店總計) 他店開戶客來本店消費餘額 (他店補貼本店),+$${crossBranchMetrics.crossBranchIn}\n`;
+          csvContent += `${selectedBranch} 剩餘未消費餘額 (分店負債),$${metrics.branchOutstandingTDollar}\n`;
+          csvContent += `(跨店總計) 他店儲值額來本店消費 (他店補貼本店),+$${crossBranchMetrics.crossBranchIn}\n`;
           crossBranchMetrics.inDetails.forEach(item => {
-            csvContent += `  └ ${item.branch}客來${selectedBranch}消費,+$${item.amount}\n`;
+            csvContent += `  └ ${item.branch}儲值額來${selectedBranch}消費,+$${item.amount}\n`;
           });
-          csvContent += `(跨店總計) 本店開戶客去他店消費餘額 (本店應上繳他店),-$${crossBranchMetrics.crossBranchOut}\n`;
+          csvContent += `(跨店總計) 本店儲值額去他店消費 (本店應上繳他店),-$${crossBranchMetrics.crossBranchOut}\n`;
           crossBranchMetrics.outDetails.forEach(item => {
-            csvContent += `  └ ${selectedBranch}客去${item.branch}消費,-$${item.amount}\n`;
+            csvContent += `  └ ${selectedBranch}儲值額去${item.branch}消費,-$${item.amount}\n`;
           });
       }
       csvContent += `\n`;
@@ -837,63 +882,64 @@ export default function FinancePage() {
                 {selectedBranch !== 'ALL' && <p className="text-[9px] text-gray-500 mt-2">💡 此為該店點「使用餘額扣抵」的總額。若有跨店消費，需參閱右側【跨店資金結算】板塊。</p>}
               </div>
 
-              {/* 動態多店跨店資金結算卡片（新版左右分欄排版） */}
               {selectedBranch !== 'ALL' && (
                 <div className="bg-blue-900/10 p-6 rounded-[32px] border border-blue-500/20 relative overflow-hidden flex flex-col justify-between">
                    <p className="text-[10px] font-bold text-blue-400 uppercase tracking-widest mb-4 border-b border-blue-500/20 pb-2">
                      🔄 跨店資金結算 (本月餘額消費)
                    </p>
-                   <div className="space-y-5">
-                     {/* 綠色行：他店客 -> 來本店消費 */}
-                     <div className="flex justify-between items-start gap-3">
-                       <div>
-                         <p className="text-[11px] text-gray-300 font-bold">他店客 → 來本店消費</p>
-                         <p className="text-2xl font-mono text-green-400 font-black mt-1">
-                           +${crossBranchMetrics.crossBranchIn.toLocaleString()}
-                         </p>
+                   {!crossBranchPool.includes(selectedBranch) ? (
+                     <p className="text-xs text-gray-500 py-6 text-center">此門店目前未開啟跨店資金結算功能</p>
+                   ) : (
+                     <div className="space-y-5">
+                       <div className="flex justify-between items-start gap-3">
+                         <div>
+                           <p className="text-[11px] text-gray-300 font-bold">他店客 → 來本店消費</p>
+                           <p className="text-2xl font-mono text-green-400 font-black mt-1">
+                             +${crossBranchMetrics.crossBranchIn.toLocaleString()}
+                           </p>
+                         </div>
+                         <div className="flex flex-col items-end gap-1.5">
+                           <span className="text-[9px] bg-green-500/15 text-green-400 border border-green-500/30 px-2 py-0.5 rounded-full font-bold">
+                             他店補貼本店
+                           </span>
+                           {crossBranchMetrics.inDetails.map(item => (
+                             <div key={`in-${item.branch}`} className="flex items-center gap-1.5 text-xs font-mono">
+                               <span className="bg-white/10 text-gray-200 px-2 py-0.5 rounded-md font-bold text-[10px]">
+                                 {item.branch}
+                               </span>
+                               <span className="text-green-400 font-bold min-w-[48px] text-right">
+                                 +${item.amount.toLocaleString()}
+                               </span>
+                             </div>
+                           ))}
+                         </div>
                        </div>
-                       <div className="flex flex-col items-end gap-1.5">
-                         <span className="text-[9px] bg-green-500/15 text-green-400 border border-green-500/30 px-2 py-0.5 rounded-full font-bold">
-                           他店補貼本店
-                         </span>
-                         {crossBranchMetrics.inDetails.map(item => (
-                           <div key={`in-${item.branch}`} className="flex items-center gap-1.5 text-xs font-mono">
-                             <span className="bg-white/10 text-gray-200 px-2 py-0.5 rounded-md font-bold text-[10px]">
-                               {item.branch}
-                             </span>
-                             <span className="text-green-400 font-bold min-w-[48px] text-right">
-                               +${item.amount.toLocaleString()}
-                             </span>
-                           </div>
-                         ))}
-                       </div>
-                     </div>
 
-                     {/* 紅色行：本店客 -> 去他店消費 */}
-                     <div className="flex justify-between items-start gap-3 pt-4 border-t border-white/5">
-                       <div>
-                         <p className="text-[11px] text-gray-300 font-bold">本店客 → 去他店消費</p>
-                         <p className="text-2xl font-mono text-red-400 font-black mt-1">
-                           -${crossBranchMetrics.crossBranchOut.toLocaleString()}
-                         </p>
-                       </div>
-                       <div className="flex flex-col items-end gap-1.5">
-                         <span className="text-[9px] bg-red-500/15 text-red-400 border border-red-500/30 px-2 py-0.5 rounded-full font-bold">
-                           本店應上繳他店
-                         </span>
-                         {crossBranchMetrics.outDetails.map(item => (
-                           <div key={`out-${item.branch}`} className="flex items-center gap-1.5 text-xs font-mono">
-                             <span className="bg-white/10 text-gray-200 px-2 py-0.5 rounded-md font-bold text-[10px]">
-                               {item.branch}
-                             </span>
-                             <span className="text-red-400 font-bold min-w-[48px] text-right">
-                               -${item.amount.toLocaleString()}
-                             </span>
-                           </div>
-                         ))}
+                       <div className="flex justify-between items-start gap-3 pt-4 border-t border-white/5">
+                         <div>
+                           <p className="text-[11px] text-gray-300 font-bold">本店客 → 去他店消費</p>
+                           <p className="text-2xl font-mono text-red-400 font-black mt-1">
+                             -${crossBranchMetrics.crossBranchOut.toLocaleString()}
+                           </p>
+                         </div>
+                         <div className="flex flex-col items-end gap-1.5">
+                           <span className="text-[9px] bg-red-500/15 text-red-400 border border-red-500/30 px-2 py-0.5 rounded-full font-bold">
+                             本店應上繳他店
+                           </span>
+                           {crossBranchMetrics.outDetails.map(item => (
+                             <div key={`out-${item.branch}`} className="flex items-center gap-1.5 text-xs font-mono">
+                               <span className="bg-white/10 text-gray-200 px-2 py-0.5 rounded-md font-bold text-[10px]">
+                                 {item.branch}
+                               </span>
+                               <span className="text-red-400 font-bold min-w-[48px] text-right">
+                                 -${item.amount.toLocaleString()}
+                               </span>
+                             </div>
+                           ))}
+                         </div>
                        </div>
                      </div>
-                   </div>
+                   )}
                 </div>
               )}
 
@@ -901,12 +947,12 @@ export default function FinancePage() {
                  {selectedBranch === 'ALL' && <div className="absolute top-0 right-0 w-24 h-24 bg-red-500/5 rounded-bl-[100px] -z-10"></div>}
                  {selectedBranch !== 'ALL' && <div className="absolute top-0 right-0 w-24 h-24 bg-blue-500/5 rounded-bl-[100px] -z-10"></div>}
                 <p className="text-[10px] font-bold text-gray-500 uppercase tracking-widest mb-2 flex items-center gap-1">
-                  {selectedBranch === 'ALL' ? '系統全線總未消費餘額' : `${selectedBranch} 開戶客未消費餘額`} <i className="fa-solid fa-circle-info text-gray-600" title="此數字不受月份影響，為全店當下總負債"></i>
+                  {selectedBranch === 'ALL' ? '系統全線總未消費餘額' : `${selectedBranch} 剩餘未消費餘額`} <i className="fa-solid fa-circle-info text-gray-600" title="此數字不受月份影響，為全店當下總負債"></i>
                 </p>
                 <p className="text-4xl font-black text-gray-300 tracking-tighter">
                   ${selectedBranch === 'ALL' ? metrics.outstandingTDollar.toLocaleString() : metrics.branchOutstandingTDollar.toLocaleString()}
                 </p>
-                {selectedBranch !== 'ALL' && <p className="text-[9px] text-gray-500 mt-2">💡 僅計算歸屬於 {selectedBranch} 的會員剩餘 T-Dollar 總額</p>}
+                {selectedBranch !== 'ALL' && <p className="text-[9px] text-gray-500 mt-2">💡 計算歸屬於 {selectedBranch} 帳本的剩餘 T-Dollar 總額</p>}
               </div>
             </div>
 
@@ -991,7 +1037,16 @@ export default function FinancePage() {
                         <td className="py-4 text-[10px] text-gray-500 font-mono uppercase">{new Date(tx.timestamp).toLocaleString('zh-HK', { month: 'short', day: '2-digit', hour: '2-digit', minute:'2-digit' })}</td>
                         <td className="py-4">
                           <p className="text-[10px] text-gray-300 font-bold">{tx.branch || '未指定'}</p>
-                          {userBranch !== 'ALL' && tx.branch && userBranch !== tx.branch && tx.type === 'deduct' && (
+                          {/* 優先依據實際跨店扣款明細顯示標籤 */}
+                          {tx.deductedBreakdown && tx.branch && Object.entries(tx.deductedBreakdown).map(([srcBranch, amt]) => (
+                            srcBranch !== tx.branch && Number(amt) > 0 && (
+                              <p key={srcBranch} className="text-[8px] bg-orange-500/20 text-orange-400 border border-orange-500/30 px-1 py-0.5 rounded font-bold uppercase tracking-widest mt-1 w-fit">
+                                跨店扣款 ({srcBranch} ${Math.round(amt)})
+                              </p>
+                            )
+                          ))}
+                          {/* 歷史舊單向下相容 */}
+                          {!tx.deductedBreakdown && userBranch !== 'ALL' && tx.branch && userBranch !== tx.branch && tx.type === 'deduct' && (
                             <p className="text-[8px] bg-orange-500/20 text-orange-400 border border-orange-500/30 px-1 py-0.5 rounded font-bold uppercase tracking-widest mt-1 w-fit">
                               跨店客 ({userBranch})
                             </p>
@@ -1193,7 +1248,6 @@ export default function FinancePage() {
         </div>
       )}
 
-      {/* 修改單據：適配全類型資料結構 */}
       {editingTx && (
         <div className="fixed inset-0 bg-black/90 z-[80] flex items-center justify-center p-4 backdrop-blur-sm">
           <div className="bg-[#121212] w-full max-w-md rounded-[32px] p-8 border border-blue-500/30 shadow-2xl relative animate-fade-in">
@@ -1230,7 +1284,6 @@ export default function FinancePage() {
                     ) : (
                       servicesData.map(s => <option key={s.id} value={s.name}>{s.name}</option>)
                     )}
-                    {/* 保留舊項目名稱防呆 */}
                     {!servicesData.find(s => s.name === editingTx.service) && !packagesData.find(p => p.name === editingTx.packageName) && (
                       <option value={editingTx.service || editingTx.packageName}>{editingTx.service || editingTx.packageName}</option>
                     )}
