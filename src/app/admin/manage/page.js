@@ -312,7 +312,7 @@ export default function AdminManagePage() {
 
   // 執行批量歸零（支援超過 500 筆自動分批寫入）
   const executePointReset = async () => {
-    if (currentAdminRole !== 'admin') return toast.error("⛔ 權限不足：僅限老闆操作");
+    if (currentUserRole !== 'admin') return toast.error("⛔ 權限不足：僅限老闆操作");
     if (pointResetPreview.length === 0) return;
 
     const totalClearPts = Math.round(pointResetPreview.reduce((acc, item) => acc + item.deductPts, 0));
