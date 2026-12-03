@@ -10,6 +10,15 @@ import { Toaster, toast } from 'react-hot-toast';
 // 防止浮點數運算誤差的金額四捨五入工具
 const roundMoney = (val) => Math.round((Number(val) || 0) * 100) / 100;
 
+// 安全組裝補單日期與當前時分秒（避免 new Date('YYYY-MM-DD') 時區偏移跳日）
+const buildCustomTimestamp = (dateStr) => {
+  if (!dateStr) return new Date().toISOString();
+  const now = new Date();
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const customDate = new Date(y, m - 1, d, now.getHours(), now.getMinutes(), now.getSeconds());
+  return customDate.toISOString();
+};
+
 // 初始化並校準會員的分店子錢包（向下相容舊會員與手動調整）
 const normalizeBranchBalances = (userData, fallbackBranch) => {
   const totalBal = roundMoney(userData.tDollarBalance || 0);
@@ -25,7 +34,6 @@ const normalizeBranchBalances = (userData, fallbackBranch) => {
   if (Object.keys(bb).length === 0 && totalBal > 0) {
     bb[originBranch] = totalBal;
   } else if (currentSum !== totalBal) {
-    // 若總額與子錢包加總有落差（例如舊版手動調整），自動補齊至原開戶店
     const diff = roundMoney(totalBal - currentSum);
     bb[originBranch] = Math.max(0, roundMoney((bb[originBranch] || 0) + diff));
   }
@@ -48,7 +56,8 @@ export default function SmartPOS() {
   const [services, setServices] = useState([]); 
   const [tiers, setTiers] = useState([]); 
   const [packages, setPackages] = useState([]); 
-  const [globalSettings, setGlobalSettings] = useState({ validityDays: 365 }); 
+  // 預設採用 $100 = 1 T-Point，若後台 global_config 有設定則自動覆蓋
+  const [globalSettings, setGlobalSettings] = useState({ validityDays: 365, dollarsPerPoint: 100 }); 
   
   const [rawCategories, setRawCategories] = useState([]);
 
@@ -74,6 +83,7 @@ export default function SmartPOS() {
   const [topUpUser, setTopUpUser] = useState(null);
   const [topUpTab, setTopUpTab] = useState('tdollar'); 
   const [topUpForm, setTopUpForm] = useState({ amount: '', paymentMethod: 'Cash', packageId: '' });
+  const [customTopUpDate, setCustomTopUpDate] = useState(''); // 增值/售票補單自訂日期
 
   const [numpadConfig, setNumpadConfig] = useState({ isOpen: false, title: '', value: '', onConfirm: null, isPhone: false });
   const [selectorConfig, setSelectorConfig] = useState({ isOpen: false, type: '', title: '', onSelect: null });
@@ -162,7 +172,13 @@ export default function SmartPOS() {
     setTiers(tData);
 
     const settingsDoc = setSnap.docs.find(d => d.id === 'global_config');
-    if (settingsDoc) setGlobalSettings({ validityDays: Number(settingsDoc.data().validityDays) || 365 });
+    if (settingsDoc) {
+      const sData = settingsDoc.data();
+      setGlobalSettings({
+        validityDays: Number(sData.validityDays) || 365,
+        dollarsPerPoint: Number(sData.dollarsPerPoint) > 0 ? Number(sData.dollarsPerPoint) : 100
+      });
+    }
 
     const catData = cSnap.docs ? cSnap.docs.map(d => d.data()) : [];
     setRawCategories(catData);
@@ -354,15 +370,9 @@ export default function SmartPOS() {
        return toast.error("抵扣積分不能超過總金額！", { id: toastId });
     }
 
-    let finalTimestamp = new Date().toISOString();
-    if (customHistoryDate) {
-        const today = new Date();
-        const historyDate = new Date(customHistoryDate);
-        historyDate.setHours(today.getHours(), today.getMinutes(), today.getSeconds());
-        finalTimestamp = historyDate.toISOString();
-    }
-
+    const finalTimestamp = buildCustomTimestamp(customHistoryDate);
     const operator = currentUserName || currentUserRole || 'Staff';
+    const pointRate = Number(globalSettings.dollarsPerPoint) > 0 ? Number(globalSettings.dollarsPerPoint) : 100;
 
     try {
       if (checkoutSession.userId) {
@@ -386,13 +396,16 @@ export default function SmartPOS() {
           deductOrder.push(...otherBranches);
           deductOrder.push(currentBranch);
 
+          let earnedCashPts = 0;
           if (finalCashToPay > 0) {
             if (checkoutPaymentMethod === 't_dollar') {
                finalTDollarBal = roundMoney(finalTDollarBal - finalCashToPay);
                if (finalTDollarBal < 0) throw new Error(`T-Dollar 餘額不足！當前僅剩 $${currentData.tDollarBalance || 0}`);
                userUpdatePayload.tDollarBalance = finalTDollarBal;
             } else {
-               finalPointsBal = roundMoney(finalPointsBal + finalCashToPay);
+               // 依動態比例換算賺取積分（例如 $100 = 1分，無條件捨去取整數）
+               earnedCashPts = Math.floor(finalCashToPay / pointRate);
+               finalPointsBal = roundMoney(finalPointsBal + earnedCashPts);
                userUpdatePayload.points = finalPointsBal;
             }
           }
@@ -427,6 +440,7 @@ export default function SmartPOS() {
 
           // 逐項扣除分店子錢包並記錄 deductedBreakdown
           let remainingPointsToApply = pointsDeducted;
+          let cashPtsRecorded = false;
 
           cart.forEach(item => {
              const newTxRef = doc(collection(db, "transactions"));
@@ -454,6 +468,10 @@ export default function SmartPOS() {
                  }
                }
 
+               // 將整單現金結帳獲得的積分紀錄於第一筆 member_cash 單據，供日後盤點稽核
+               const txPointsAdded = (isCashPayment && !cashPtsRecorded) ? earnedCashPts : 0;
+               if (isCashPayment) cashPtsRecorded = true;
+
                tx.set(newTxRef, {
                  branch: currentBranch,
                  userId: userRef.id,
@@ -464,6 +482,7 @@ export default function SmartPOS() {
                  service: item.name,
                  stylist: item.stylist,
                  type: isCashPayment ? "member_cash" : "deduct",
+                 ...(isCashPayment ? { pointsAdded: txPointsAdded } : {}),
                  ...(Object.keys(itemBreakdown).length > 0 ? { deductedBreakdown: itemBreakdown } : {}),
                  balanceAfter: finalTDollarBal,
                  operatorName: operator,
@@ -504,14 +523,12 @@ export default function SmartPOS() {
           if (checkoutPaymentMethod === 't_dollar' && finalCashToPay > 0) {
             userUpdatePayload.branchBalances = branchBalances;
 
-            // 🚀 自動轉移會籍邏輯：若原歸屬門店餘額已歸零，自動轉移至尚有餘額的分店
+            // 自動轉移會籍邏輯：若原歸屬門店餘額已歸零，自動轉移至尚有餘額的分店
             const currentOrigin = currentData.branch;
             if (currentOrigin && currentOrigin !== 'ALL' && roundMoney(branchBalances[currentOrigin] || 0) <= 0) {
               if (roundMoney(branchBalances[currentBranch] || 0) > 0) {
-                // 優先轉移至當前消費分店
                 userUpdatePayload.branch = currentBranch;
               } else {
-                // 若當前消費分店也無餘額，則轉移至第一個仍有餘額的分店
                 const nextActiveBranch = Object.keys(branchBalances).find(b => roundMoney(branchBalances[b]) > 0);
                 if (nextActiveBranch) {
                   userUpdatePayload.branch = nextActiveBranch;
@@ -627,10 +644,15 @@ export default function SmartPOS() {
     if (!currentBranch) return toast.error("系統錯誤：未綁定門市");
     if (!topUpUser) return;
     const operator = currentUserName || currentUserRole || 'Staff';
+    const pointRate = Number(globalSettings.dollarsPerPoint) > 0 ? Number(globalSettings.dollarsPerPoint) : 100;
+
+    // 支援補單自訂日期（到期日亦以該交易日為基準往後推算）
+    const actionTimestamp = buildCustomTimestamp(customTopUpDate);
+    const baseTimeMs = new Date(actionTimestamp).getTime();
+    const newExpiry = new Date(baseTimeMs + globalSettings.validityDays * 24 * 60 * 60 * 1000).toISOString();
 
     try {
       const userRef = doc(db, 'users', topUpUser.id);
-      const newExpiry = new Date(Date.now() + globalSettings.validityDays * 24 * 60 * 60 * 1000).toISOString();
 
       if (topUpTab === 'tdollar') {
         if (!topUpForm.amount || isNaN(topUpForm.amount) || topUpForm.amount <= 0) return toast.error("請輸入有效充值金額");
@@ -640,19 +662,24 @@ export default function SmartPOS() {
         let newTier = { name: '基本會員 (Basic)', discount: 1, upgradeBonus: 0, giftPackageName: '' };
         for (const t of tiers) { if (newTotalTopUp >= Number(t.threshold)) { newTier = t; break; } }
 
-        let upgradeBonus = 0; let giftPkgName = ''; let giftPkgGrids = 0; let isUpgraded = false;
+        let upgradeBonus = 0; let giftPkgName = ''; let giftPkgGrids = 0;
         if (newTier.name !== (topUpUser.tier || '基本會員 (Basic)') && newTier.name !== '基本會員 (Basic)') {
-            isUpgraded = true; upgradeBonus = Number(newTier.upgradeBonus) || 0;
+            upgradeBonus = Number(newTier.upgradeBonus) || 0;
             if (newTier.giftPackageName) { giftPkgName = newTier.giftPackageName; const pkgData = packages.find(p => p.name === giftPkgName); if (pkgData) giftPkgGrids = Number(pkgData.quantity); }
         }
 
-        if (!window.confirm(`確認收取 ${topUpForm.paymentMethod} $${paidHKD}？\n\n結算後等級：${newTier.name} (${newTier.discount * 10} 折)`)) return;
+        // 依動態比例換算賺取積分（例如 $100 = 1分）
+        const baseEarnedPts = Math.floor(paidHKD / pointRate);
+        const totalPointsToAdd = roundMoney(baseEarnedPts + upgradeBonus);
+
+        const dateNotice = customTopUpDate ? `\n📅 補單日期：${customTopUpDate}` : '';
+        if (!window.confirm(`確認收取 ${topUpForm.paymentMethod} $${paidHKD}？${dateNotice}\n\n獲得積分：+${totalPointsToAdd} 分\n結算後等級：${newTier.name} (${newTier.discount * 10} 折)`)) return;
 
         await runTransaction(db, async (transaction) => {
           const userDoc = await transaction.get(userRef);
           const uData = userDoc.data();
           const newBalance = roundMoney((uData.tDollarBalance || 0) + paidHKD);
-          const newPoints = roundMoney((uData.points || 0) + paidHKD + upgradeBonus);
+          const newPoints = roundMoney((uData.points || 0) + totalPointsToAdd);
           let newPackageBalances = uData.packageBalances || {};
           if (giftPkgGrids > 0) newPackageBalances = { ...newPackageBalances, [giftPkgName]: (newPackageBalances[giftPkgName] || 0) + giftPkgGrids };
 
@@ -660,7 +687,7 @@ export default function SmartPOS() {
           let branchBalances = normalizeBranchBalances(uData, currentBranch);
           branchBalances[currentBranch] = roundMoney((branchBalances[currentBranch] || 0) + paidHKD);
 
-          // 🚀 自動轉移會籍邏輯：若原歸屬門店已無餘額，儲值後直接將會員歸屬轉為當前儲值門店
+          // 自動轉移會籍邏輯：若原歸屬門店已無餘額，儲值後直接將會員歸屬轉為當前儲值門店
           let updatedBranch = uData.branch || currentBranch;
           if (updatedBranch !== 'ALL' && roundMoney(branchBalances[updatedBranch] || 0) <= 0) {
             updatedBranch = currentBranch;
@@ -669,7 +696,7 @@ export default function SmartPOS() {
           transaction.update(userRef, {
             tDollarBalance: newBalance,
             branchBalances: branchBalances,
-            branch: updatedBranch, // 自動寫入最新歸屬分店
+            branch: updatedBranch,
             points: newPoints,
             totalTopUp: newTotalTopUp,
             tier: newTier.name,
@@ -685,22 +712,23 @@ export default function SmartPOS() {
             type: "topup",
             tDollarAdded: paidHKD,
             balanceAfter: newBalance,
-            pointsAdded: roundMoney(paidHKD + upgradeBonus),
+            pointsAdded: totalPointsToAdd,
             upgradeBonusAdded: upgradeBonus,
             giftPackageAdded: giftPkgName,
             amountPaidHKD: paidHKD,
             paymentMethod: topUpForm.paymentMethod,
             operatorName: operator,
-            timestamp: new Date().toISOString()
+            timestamp: actionTimestamp
           });
         });
-        toast.success(`增值成功！已將客人升級至 ${newTier.name}`);
+        toast.success(customTopUpDate ? `補單增值成功 (${customTopUpDate})！` : `增值成功！已將客人升級至 ${newTier.name}`);
 
       } else if (topUpTab === 'package') {
         const pkg = packages.find(p => p.id === topUpForm.packageId);
         if (!pkg) return toast.error("請選擇套票");
         const paidHKD = roundMoney(pkg.price);
-        if (!window.confirm(`確認收取 ${topUpForm.paymentMethod} $${paidHKD} 售出【${pkg.name}】？`)) return;
+        const dateNotice = customTopUpDate ? `\n📅 補單日期：${customTopUpDate}` : '';
+        if (!window.confirm(`確認收取 ${topUpForm.paymentMethod} $${paidHKD} 售出【${pkg.name}】？${dateNotice}`)) return;
 
         await runTransaction(db, async (transaction) => {
           const userDoc = await transaction.get(userRef);
@@ -719,10 +747,10 @@ export default function SmartPOS() {
             balanceAfter: currentTDollarBal,
             paymentMethod: topUpForm.paymentMethod,
             operatorName: operator,
-            timestamp: new Date().toISOString()
+            timestamp: actionTimestamp
           });
         });
-        toast.success(`成功售出套票：${pkg.name}`);
+        toast.success(customTopUpDate ? `補單售出套票成功 (${customTopUpDate})！` : `成功售出套票：${pkg.name}`);
       } else if (topUpTab === 'admin_adjust_pkg') {
         const pkg = packages.find(p => p.id === topUpForm.packageId);
         if (!pkg) return toast.error("請選擇套票");
@@ -750,7 +778,7 @@ export default function SmartPOS() {
         });
         toast.success(`套票次數已靜默修正為 ${newGrids} 次！`);
       }
-      setShowTopUpModal(false); setTopUpUser(null); setTopUpPhone('+852'); setTopUpForm({ amount: '', paymentMethod: 'Cash', packageId: '' });
+      setShowTopUpModal(false); setTopUpUser(null); setTopUpPhone('+852'); setTopUpForm({ amount: '', paymentMethod: 'Cash', packageId: '' }); setCustomTopUpDate('');
     } catch (error) { toast.error("操作失敗"); }
   };
 
@@ -947,7 +975,7 @@ export default function SmartPOS() {
               <i className="fa-solid fa-power-off"></i> 安全登出
            </button>
 
-           <button onClick={() => setShowTopUpModal(true)} className="bg-green-600 hover:bg-green-500 text-white px-6 py-3 rounded-xl font-bold transition flex items-center gap-2 shadow-lg shadow-green-900/50">
+           <button onClick={() => { setCustomTopUpDate(''); setShowTopUpModal(true); }} className="bg-green-600 hover:bg-green-500 text-white px-6 py-3 rounded-xl font-bold transition flex items-center gap-2 shadow-lg shadow-green-900/50">
              <i className="fa-solid fa-hand-holding-dollar"></i> 客席增值 / 售票
            </button>
         </div>
@@ -1108,7 +1136,7 @@ export default function SmartPOS() {
       {showTopUpModal && (
         <div className="fixed inset-0 bg-black/90 z-[60] flex items-center justify-center p-4 md:p-6 backdrop-blur-sm">
           <div className="bg-[#121212] w-full max-w-lg max-h-[90vh] overflow-y-auto custom-scrollbar rounded-[40px] p-6 md:p-10 border border-[#D4AF37]/30 shadow-[0_0_50px_rgba(212,175,55,0.15)] relative">
-            <button onClick={() => {setShowTopUpModal(false); setTopUpUser(null); setTopUpPhone('+852');}} className="absolute top-6 right-6 text-gray-500 hover:text-white"><i className="fa-solid fa-xmark text-xl"></i></button>
+            <button onClick={() => {setShowTopUpModal(false); setTopUpUser(null); setTopUpPhone('+852'); setCustomTopUpDate('');}} className="absolute top-6 right-6 text-gray-500 hover:text-white"><i className="fa-solid fa-xmark text-xl"></i></button>
             <h2 className="text-2xl font-black text-white italic mb-6">Store Action <span className="text-xs text-[#D4AF37] ml-2 not-italic">@{currentBranch}</span></h2>
             
             <div className="flex gap-2 mb-6">
@@ -1178,7 +1206,9 @@ export default function SmartPOS() {
 
                 {topUpTab === 'tdollar' && (
                   <div className="space-y-2 animate-fade-in">
-                    <label className="text-[10px] font-bold text-[#D4AF37] uppercase tracking-widest ml-1">充值金額 (HKD) - 1:1 兌換 T-Dollar</label>
+                    <label className="text-[10px] font-bold text-[#D4AF37] uppercase tracking-widest ml-1">
+                      充值金額 (HKD) - 1:1 兌換 T-Dollar（每 ${globalSettings.dollarsPerPoint || 100} 贈 1 分）
+                    </label>
                     <div className="flex gap-2 mb-2">
                       {[1000, 3000, 5000].map(amt => (
                         <button key={amt} type="button" onClick={() => setTopUpForm({...topUpForm, amount: amt})} className="flex-1 bg-white/5 hover:bg-white/10 border border-white/10 py-2 rounded-xl text-white text-xs font-bold transition">${amt}</button>
@@ -1235,8 +1265,21 @@ export default function SmartPOS() {
                       </select>
                     </div>
 
+                    {/* 新增：增值／售賣套票自訂補單日期 */}
+                    <div className="bg-[#1a1a1a] p-4 rounded-2xl border border-white/5 shadow-inner animate-fade-in">
+                      <label className="text-[10px] text-gray-400 uppercase tracking-widest font-bold flex items-center gap-2 mb-2">
+                        <i className="fa-regular fa-calendar-days text-[#D4AF37]"></i> 自訂增值/售票日期 (若為補單請選擇，否則留空即為今日)
+                      </label>
+                      <input 
+                        type="date" 
+                        value={customTopUpDate} 
+                        onChange={e => setCustomTopUpDate(e.target.value)}
+                        className="w-full bg-black border border-white/10 p-3 rounded-lg text-white text-sm outline-none focus:border-[#D4AF37] transition-colors" 
+                      />
+                    </div>
+
                     <button type="submit" className={`w-full font-black py-4 rounded-2xl uppercase tracking-widest text-xs hover:scale-105 transition-all shadow-xl animate-fade-in ${topUpTab === 'tdollar' ? 'bg-[#D4AF37] text-black' : 'bg-purple-500 text-white hover:bg-purple-400'}`}>
-                      確認收款並存入系統
+                      {customTopUpDate ? `確認補單收款 (${customTopUpDate})` : '確認收款並存入系統'}
                     </button>
                   </>
                 ) : (
