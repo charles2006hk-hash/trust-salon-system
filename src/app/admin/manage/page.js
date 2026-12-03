@@ -63,6 +63,7 @@ export default function AdminManagePage() {
   const [pointResetPreview, setPointResetPreview] = useState([]);
   const [scanningPoints, setScanningPoints] = useState(false);
   const [executingPointReset, setExecutingPointReset] = useState(false);
+  const [configuredPointRate, setConfiguredPointRate] = useState(100);
 
   const defaultLabels = {
     R1: 'R1 R CUT', R2: 'R2 R COLOR', R3: 'R3 R PERM', R4: 'R4 R TREATMENT',
@@ -91,7 +92,7 @@ export default function AdminManagePage() {
   const initialForm = { 
     name: '', price: '', category: '', title: '', content: '', 
     expiry: '', points: '', icon: '', tag: '', threshold: '', discount: '', 
-    quantity: '', upgradeBonus: '', giftPackageName: '', validityDays: 365,
+    quantity: '', upgradeBonus: '', giftPackageName: '', validityDays: 365, dollarsPerPoint: 100,
     commissionCode: 'W1', templateId: '', templateName: '', 
     commissions: JSON.parse(JSON.stringify({ ...defaultCommissions, bonusTier: { enabled: false, threshold: 3000, triggerCodes: [], bonusRules: defaultCommissions } })), 
     branch: '', phoneNumber: '+852', commissionLabels: defaultLabels,
@@ -138,8 +139,10 @@ export default function AdminManagePage() {
   const fetchSettingsConfig = async () => {
     try {
       const snap = await getDoc(doc(db, 'settings', 'global_config'));
-      if (snap.exists() && snap.data().commissionLabels) {
-        setGlobalLabels(snap.data().commissionLabels);
+      if (snap.exists()) {
+        const sData = snap.data();
+        if (sData.commissionLabels) setGlobalLabels(sData.commissionLabels);
+        if (Number(sData.dollarsPerPoint) > 0) setConfiguredPointRate(Number(sData.dollarsPerPoint));
       }
     } catch(e) {}
   };
@@ -157,9 +160,20 @@ export default function AdminManagePage() {
       if (activeTab === 'settings') {
         const settingsDoc = data.find(d => d.id === 'global_config');
         if (settingsDoc) {
-          setFormData({...initialForm, validityDays: settingsDoc.validityDays || 365, commissionLabels: settingsDoc.commissionLabels || defaultLabels});
+          setFormData({
+            ...initialForm,
+            validityDays: settingsDoc.validityDays || 365,
+            dollarsPerPoint: Number(settingsDoc.dollarsPerPoint) > 0 ? Number(settingsDoc.dollarsPerPoint) : 100,
+            commissionLabels: settingsDoc.commissionLabels || defaultLabels
+          });
         } else {
-          setFormData({...initialForm, validityDays: 365, commissionLabels: defaultLabels, name: '全局系統參數'});
+          setFormData({
+            ...initialForm,
+            validityDays: 365,
+            dollarsPerPoint: 100,
+            commissionLabels: defaultLabels,
+            name: '全局系統參數'
+          });
         }
       }
       setList(data);
@@ -203,7 +217,7 @@ export default function AdminManagePage() {
   };
 
   // ==============================================================
-  // 掃描並預覽：將指定日期（預設 2026-12-01）之前的舊 T-Point 歸零
+  // 掃描並預覽：將指定日期之前的舊 T-Point 歸零
   // ==============================================================
   const scanExpiredPoints = async () => {
     if (!pointCutoffDate) return toast.error("請先選擇保留起算日期");
@@ -212,11 +226,10 @@ export default function AdminManagePage() {
     try {
       const cutoffISO = `${pointCutoffDate}T00:00:00`;
 
-      // 1. 撈取 cutoffDate 之後的交易，精準計算保留的積分（避免誤清 12 月新獲得的積分）
       const qRecentTx = query(collection(db, 'transactions'), where('timestamp', '>=', cutoffISO));
       const txSnap = await getDocs(qRecentTx);
 
-      const postCutoffDelta = {}; // { key: netEarnedPointsAfterCutoff }
+      const postCutoffDelta = {};
       const addDelta = (userId, phone, delta) => {
         if (!delta) return;
         const cleanPhone = phone ? phone.replace('+852', '') : '';
@@ -224,7 +237,6 @@ export default function AdminManagePage() {
         if (cleanPhone) postCutoffDelta[`P_${cleanPhone}`] = roundMoney((postCutoffDelta[`P_${cleanPhone}`] || 0) + delta);
       };
 
-      // 將同一時間戳記的結帳紀錄分組，精準還原現金結帳實付獲得的積分
       const txByCheckout = {};
       txSnap.docs.forEach(d => {
         const tx = d.data();
@@ -236,13 +248,19 @@ export default function AdminManagePage() {
       Object.values(txByCheckout).forEach(group => {
         let cashPaidItemsTotal = 0;
         let pointsDeductedInGroup = 0;
+        let hasExplicitMemberCashPoints = false;
         let sampleTx = group[0];
 
         group.forEach(tx => {
           if (tx.type === 'topup') {
             addDelta(tx.userId, tx.phoneNumber, Number(tx.pointsAdded || 0));
           } else if (tx.type === 'member_cash') {
-            cashPaidItemsTotal = roundMoney(cashPaidItemsTotal + Number(tx.amount || 0));
+            if (tx.pointsAdded !== undefined) {
+              hasExplicitMemberCashPoints = true;
+              addDelta(tx.userId, tx.phoneNumber, Number(tx.pointsAdded || 0));
+            } else {
+              cashPaidItemsTotal = roundMoney(cashPaidItemsTotal + Number(tx.amount || 0));
+            }
           } else if (tx.type === 'deduct_points') {
             pointsDeductedInGroup = roundMoney(pointsDeductedInGroup + Number(tx.pointsDeducted || 0));
           } else if (tx.type === 'admin_adjustment') {
@@ -250,9 +268,10 @@ export default function AdminManagePage() {
           }
         });
 
-        // 會員現金結帳時，實付現金部分 (扣除折抵積分後) 會 1:1 賺取新積分
-        if (cashPaidItemsTotal > 0) {
-          const earnedFromCash = Math.max(0, roundMoney(cashPaidItemsTotal - pointsDeductedInGroup));
+        // 向下相容尚未寫入 pointsAdded 的舊版 member_cash 單據
+        if (!hasExplicitMemberCashPoints && cashPaidItemsTotal > 0) {
+          const netCash = Math.max(0, roundMoney(cashPaidItemsTotal - pointsDeductedInGroup));
+          const earnedFromCash = Math.floor(netCash / (configuredPointRate || 100));
           addDelta(sampleTx.userId, sampleTx.phoneNumber, earnedFromCash);
         }
         if (pointsDeductedInGroup > 0) {
@@ -260,7 +279,6 @@ export default function AdminManagePage() {
         }
       });
 
-      // 2. 掃描所有會員帳戶
       const usersSnap = await getDocs(collection(db, 'users'));
       const previewList = [];
 
@@ -310,7 +328,7 @@ export default function AdminManagePage() {
     }
   };
 
-  // 執行批量歸零（支援超過 500 筆自動分批寫入）
+  // 執行批量歸零（已修復 currentUserRole 權限判斷變數）
   const executePointReset = async () => {
     if (currentUserRole !== 'admin') return toast.error("⛔ 權限不足：僅限老闆操作");
     if (pointResetPreview.length === 0) return;
@@ -318,7 +336,7 @@ export default function AdminManagePage() {
     const totalClearPts = Math.round(pointResetPreview.reduce((acc, item) => acc + item.deductPts, 0));
     const isConfirm = window.confirm(
       `⚠️ 批量積分歸零確認\n\n` +
-      `規則：保留 ${pointCutoffDate} 起新增積分，其餘（11月或之前）全部歸零。\n` +
+      `規則：保留 ${pointCutoffDate} 起新增積分，其餘舊積分全部歸零。\n` +
       `受影響會員數：${pointResetPreview.length} 位\n` +
       `總計清零積分：${totalClearPts.toLocaleString()} PTS\n\n` +
       `此操作無法一鍵還原，確定要執行嗎？`
@@ -329,7 +347,6 @@ export default function AdminManagePage() {
     const toastId = toast.loading(`正在批量歸零 ${pointResetPreview.length} 位會員積分...`);
 
     try {
-      // 每位會員需寫入 2 筆文件（update users + add transaction），故每批上限設為 200 人（400 writes < 500）
       const chunkSize = 200;
       const nowISO = new Date().toISOString();
 
@@ -360,7 +377,6 @@ export default function AdminManagePage() {
         await batch.commit();
       }
 
-      // 寫入全域審計日誌
       await addDoc(collection(db, 'audit_logs'), {
         module: 'points_expiration',
         action: 'batch_reset_expired_points',
@@ -483,13 +499,16 @@ export default function AdminManagePage() {
       }
 
       if (activeTab === 'settings') {
+         const parsedRate = Number(dataToSave.dollarsPerPoint) > 0 ? Number(dataToSave.dollarsPerPoint) : 100;
          await setDoc(doc(db, 'settings', 'global_config'), { 
            validityDays: Number(dataToSave.validityDays), 
+           dollarsPerPoint: parsedRate,
            commissionLabels: dataToSave.commissionLabels, 
            updatedAt: new Date().toISOString() 
          }, { merge: true });
          setGlobalLabels(dataToSave.commissionLabels);
-         toast.success("系統參數與自訂標籤更新成功！");
+         setConfiguredPointRate(parsedRate);
+         toast.success("系統參數、T-Point 比例與標籤更新成功！");
       } else {
         if (editingId) {
           await setDoc(doc(db, activeTab, editingId), { ...dataToSave, updatedAt: new Date().toISOString() }, { merge: true });
@@ -1027,9 +1046,19 @@ export default function AdminManagePage() {
 
                   {activeTab === 'settings' && (
                     <>
-                      <div className="space-y-2 col-span-2 mb-4">
+                      <div className="space-y-2">
                         <label className="text-sm font-bold text-[#D4AF37] uppercase tracking-widest">T-Dollar 與 積分有效期限 (天數)</label>
                         <input type="number" inputMode="decimal" className="w-full bg-black border border-[#D4AF37]/50 p-4 rounded-xl text-white focus:border-[#D4AF37] outline-none text-xl font-black" value={formData.validityDays} onChange={e => setFormData({...formData, validityDays: e.target.value})} required />
+                      </div>
+
+                      <div className="space-y-2">
+                        <label className="text-sm font-bold text-[#D4AF37] uppercase tracking-widest">T-Point 賺取比例 (每消費/儲值多少 HKD = 1 分)</label>
+                        <div className="relative">
+                          <span className="absolute left-4 top-4 text-gray-400 font-bold text-lg">$</span>
+                          <input type="number" min="1" inputMode="decimal" className="w-full bg-black border border-[#D4AF37]/50 p-4 pl-10 pr-24 rounded-xl text-white focus:border-[#D4AF37] outline-none text-xl font-black" value={formData.dollarsPerPoint} onChange={e => setFormData({...formData, dollarsPerPoint: e.target.value})} required />
+                          <span className="absolute right-4 top-4 text-[#D4AF37] font-bold text-sm">= 1 分</span>
+                        </div>
+                        <p className="text-[10px] text-gray-500">預設為 100（即 $100 = 1 T-Point，無條件捨去取整數）</p>
                       </div>
                       
                       <div className="col-span-2 pt-6 border-t border-gray-800">
