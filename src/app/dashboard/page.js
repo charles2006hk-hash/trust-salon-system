@@ -7,6 +7,9 @@ import { doc, getDoc, setDoc, collection, query, where, getDocs, addDoc } from '
 import { auth, db } from '@/lib/firebase';
 import { QRCodeSVG } from 'qrcode.react';
 
+// 防止浮點數運算誤差的數值四捨五入工具
+const roundMoney = (val) => Math.round((Number(val) || 0) * 100) / 100;
+
 export default function DashboardPage() {
   const router = useRouter();
   const [user, setUser] = useState(null);
@@ -24,13 +27,13 @@ export default function DashboardPage() {
   const [showHistory, setShowHistory] = useState(false);
   const [showQRModal, setShowQRModal] = useState(false);
 
-  // 🟢 預約系統狀態
+  // 預約系統狀態
   const [showBooking, setShowBooking] = useState(false);
   const [rawStaff, setRawStaff] = useState([]); // 儲存包含門店資訊的完整員工名單
   const [branches, setBranches] = useState([]); // 儲存門店清單
-  const [servicesData, setServicesData] = useState([]); // 🟢 儲存完整的服務資料 (含門店)
+  const [servicesData, setServicesData] = useState([]); // 儲存完整的服務資料 (含門店)
   
-  // 🟢 預約表單加入 branch 欄位
+  // 預約表單加入 branch 欄位
   const [bookingForm, setBookingForm] = useState({ branch: '', date: '', time: '', stylist: '', service: '' });
   const [bookingLoading, setBookingLoading] = useState(false);
   const [bookedSlots, setBookedSlots] = useState([]); 
@@ -55,11 +58,11 @@ export default function DashboardPage() {
               router.push('/login');
               return;
             }
-            setBalance(userData.tDollarBalance || 0);
-            setPoints(userData.points || 0); 
+            setBalance(roundMoney(userData.tDollarBalance || 0));
+            setPoints(roundMoney(userData.points || 0)); 
             setExpiryDate(userData.tDollarExpiry || null);
             setTier(userData.tier || '基本會員 (Basic)');
-            setDiscount(userData.discount || 1);
+            setDiscount(Number(userData.discount) || 1);
             setPackageBalances(userData.packageBalances || {});
           } else {
             const defaultExpiry = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
@@ -97,14 +100,13 @@ export default function DashboardPage() {
       getDocs(collection(db, 'services')),
       getDocs(collection(db, 'rewards')),
       getDocs(collection(db, 'tiers')),
-      getDocs(collection(db, 'branches')) // 🟢 抓取門店資料
+      getDocs(collection(db, 'branches'))
     ]);
     
-    // 🟢 儲存原始員工與服務物件，包含他們所屬的 branch
     setRawStaff(sSnap.docs.map(d => d.data()));
     setServicesData(svSnap.docs.map(d => d.data()));
     setRewardsList(rSnap.docs.map(d => ({ id: d.id, ...d.data() })));
-    setBranches(bSnap.docs.map(d => d.data().name));
+    setBranches(bSnap.docs.map(d => d.data().name).filter(Boolean));
     
     const tData = tSnap.docs.map(d => ({ id: d.id, ...d.data() }));
     tData.sort((a, b) => Number(a.threshold) - Number(b.threshold));
@@ -121,7 +123,6 @@ export default function DashboardPage() {
 
   useEffect(() => {
     const checkAvailableTimes = async () => {
-      // 🟢 查詢可用時間需加上 branch 條件 (選擇性，但有助於防錯)
       if (bookingForm.date && bookingForm.stylist && bookingForm.branch) {
         const q = query(
           collection(db, "appointments"), 
@@ -149,7 +150,7 @@ export default function DashboardPage() {
       await addDoc(collection(db, "appointments"), {
         userId: user.uid, 
         phoneNumber: user.phoneNumber, 
-        ...bookingForm, // 🟢 包含 branch, date, time, stylist, service
+        ...bookingForm,
         status: "pending", 
         createdAt: new Date().toISOString()
       });
@@ -173,7 +174,11 @@ export default function DashboardPage() {
     setShowHistory(true);
     const q = query(collection(db, 'transactions'), where('userId', '==', user.uid));
     const snap = await getDocs(q);
-    const txData = snap.docs.map(doc => ({ id: doc.id, ...doc.data() })).sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+    // 過濾掉內部助手獎金紀錄 (assistant_bonus / 助手服務)，不對客人顯示
+    const txData = snap.docs
+      .map(doc => ({ id: doc.id, ...doc.data() }))
+      .filter(tx => tx.type !== 'assistant_bonus' && tx.service !== '助手服務')
+      .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
     setTransactions(txData);
   };
 
@@ -182,18 +187,11 @@ export default function DashboardPage() {
     router.push('/login');
   };
 
-  const getExpiryDaysLeft = () => {
-    if (!expiryDate) return 999;
-    const diffTime = new Date(expiryDate) - new Date();
-    return Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-  };
-  const daysLeft = getExpiryDaysLeft();
-
   if (loading) return <div className="min-h-screen flex items-center justify-center text-[#D4AF37] bg-[#080808]">資料同步中...</div>;
 
   const activePackages = Object.entries(packageBalances).filter(([_, grids]) => grids > 0);
 
-  // 🟢 動態過濾：依據客人選擇的門市，只顯示該門市與跨店支援的髮型師及服務
+  // 動態過濾：依據客人選擇的門市，只顯示該門市與跨店支援的髮型師及服務
   const availableStylists = bookingForm.branch 
     ? [...new Set(rawStaff.filter(s => s.branch === bookingForm.branch || s.branch === 'ALL').map(s => s.name))]
     : [];
@@ -229,40 +227,38 @@ export default function DashboardPage() {
                 {tier}
               </span>
               {discount < 1 && (
-                <p className="text-xs text-[#D4AF37] font-bold mt-2">全單 {discount * 10} 折優惠</p>
+                <p className="text-xs text-[#D4AF37] font-bold mt-2">全單 {roundMoney(discount * 10)} 折優惠</p>
               )}
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-4 mb-6 relative z-10 border-b border-white/10 pb-6">
+          <div className="grid grid-cols-2 gap-4 relative z-10 pt-2">
             <div>
               <p className="text-[10px] text-gray-400 mb-1 uppercase tracking-widest">T-Dollar 餘額</p>
               <div className="flex items-baseline gap-1">
                 <span className="text-lg text-[#D4AF37] font-bold">$</span>
-                <span className={`text-4xl font-black tracking-tighter ${daysLeft < 0 ? 'text-red-500' : 'text-white'}`}>{balance.toLocaleString()}</span>
+                <span className="text-4xl font-black tracking-tighter text-white">{balance.toLocaleString()}</span>
               </div>
             </div>
             <div className="text-right border-l border-white/5 pl-4">
               <p className="text-[10px] text-gray-400 mb-1 uppercase tracking-widest">可用積分</p>
               <div className="flex items-baseline justify-end gap-1">
-                <span className={`text-3xl font-light ${daysLeft < 0 ? 'text-red-500' : 'text-[#D4AF37]'}`}>{points.toLocaleString()}</span>
+                <span className="text-3xl font-light text-[#D4AF37]">{points.toLocaleString()}</span>
                 <span className="text-[10px] text-[#D4AF37] font-bold">PTS</span>
               </div>
             </div>
           </div>
 
-          <div className={`mb-6 p-3 rounded-xl border relative z-10 flex items-center gap-3 ${daysLeft < 0 ? 'bg-red-500/10 border-red-500/30 text-red-400' : daysLeft <= 30 ? 'bg-orange-500/10 border-orange-500/30 text-orange-400' : 'bg-white/5 border-white/5 text-gray-400'}`}>
-             <i className="fa-solid fa-circle-exclamation text-lg"></i>
-             <div className="text-xs">
-                {daysLeft < 0 ? (
-                  <p><strong>餘額已過期！</strong> 請即回店增值以重新激活餘額。</p>
-                ) : daysLeft <= 30 ? (
-                  <p><strong>即將到期：</strong> 距離到期僅剩 <strong>{daysLeft}</strong> 天，請盡快回店增值延長有效期。</p>
-                ) : (
-                  <p>餘額與積分有效期至：{expiryDate ? new Date(expiryDate).toLocaleDateString() : '無期限'}</p>
-                )}
-             </div>
-          </div>
+          {/* 暫時隱藏有效期提示區塊（待日後確認積分兌換有效期規則後可隨時解除註解）
+          {expiryDate && (
+            <div className="mt-6 p-3 rounded-xl border relative z-10 flex items-center gap-3 bg-white/5 border-white/5 text-gray-400">
+               <i className="fa-solid fa-circle-exclamation text-lg"></i>
+               <div className="text-xs">
+                  <p>餘額與積分有效期至：{new Date(expiryDate).toLocaleDateString()}</p>
+               </div>
+            </div>
+          )}
+          */}
         </div>
 
         {/* 我的預約 */}
@@ -281,7 +277,6 @@ export default function DashboardPage() {
                      <p className="text-[10px] text-gray-400 font-bold uppercase tracking-widest">
                        <i className="fa-solid fa-scissors mr-1"></i>{app.stylist} | {app.service}
                      </p>
-                     {/* 🟢 顯示預約的門店 */}
                      {app.branch && <p className="text-[9px] text-gray-500 mt-1">📍 {app.branch}</p>}
                    </div>
                  </div>
@@ -344,7 +339,7 @@ export default function DashboardPage() {
                  </div>
                  <div className="text-right">
                    <p className={`text-xl font-black ${Number(t.discount) < 1 ? 'text-green-400' : 'text-gray-500'}`}>
-                     {Number(t.discount) < 1 ? `${Number(t.discount) * 10} 折` : '原價'}
+                     {Number(t.discount) < 1 ? `${roundMoney(Number(t.discount) * 10)} 折` : '原價'}
                    </p>
                    {t.tag && <p className="text-[8px] text-gray-500 uppercase tracking-widest">{t.tag}</p>}
                  </div>
@@ -355,7 +350,7 @@ export default function DashboardPage() {
           <div className="bg-[#121212] border border-dashed border-white/20 rounded-[32px] p-8 text-center">
              <i className="fa-solid fa-store text-4xl text-gray-600 mb-4"></i>
              <h4 className="text-white font-bold text-lg mb-2">門市儲值 · 無縫升級</h4>
-             <p className="text-xs text-gray-500 leading-relaxed mb-6">請親臨門市辦理充值。儲值金額將 <strong className="text-[#D4AF37]">1:1 全數轉換為 T-Dollar</strong> 並贈送等值積分。系統將自動為您累計金額並即時升級折扣權益！</p>
+             <p className="text-xs text-gray-500 leading-relaxed mb-6">請親臨門市辦理充值。儲值金額將 <strong className="text-[#D4AF37]">1:1 全數轉換為 T-Dollar</strong> 並贈送專屬積分。系統將自動為您累計金額並即時升級折扣權益！</p>
              <div className="flex justify-center gap-4 text-[10px] font-bold text-gray-400 tracking-widest uppercase">
                 <span><i className="fa-brands fa-alipay text-blue-400 mr-1"></i> Alipay</span>
                 <span><i className="fa-brands fa-cc-visa text-blue-600 mr-1"></i> Visa</span>
@@ -405,7 +400,7 @@ export default function DashboardPage() {
 
       </main>
 
-      {/* Modal 組件：預約系統更新 */}
+      {/* Modal 組件：預約系統 */}
       {showBooking && (
         <div className="fixed inset-0 bg-black/95 z-[70] flex items-center justify-center p-6 backdrop-blur-xl">
           <div className="bg-[#121212] w-full max-w-sm rounded-[40px] p-8 border border-white/10 relative shadow-2xl">
@@ -428,14 +423,13 @@ export default function DashboardPage() {
                 </select>
               </div>
 
-              {/* 第二步：日期與設計師 (必須先選門市) */}
+              {/* 第二步：日期與設計師 */}
               <div className={`space-y-2 transition-opacity ${!bookingForm.branch ? 'opacity-30 pointer-events-none' : 'opacity-100'}`}>
                 <label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">2. 日期與設計師</label>
                 <input type="date" required disabled={!bookingForm.branch} min={new Date().toISOString().split('T')[0]} className="w-full bg-black border border-white/10 p-4 rounded-2xl text-white outline-none focus:border-[#D4AF37] mb-3" value={bookingForm.date} onChange={e => setBookingForm({...bookingForm, date: e.target.value})} />
                 
                 <select required disabled={!bookingForm.branch} className="w-full bg-black border border-white/10 p-4 rounded-2xl text-white text-sm outline-none focus:border-[#D4AF37]" value={bookingForm.stylist} onChange={e => setBookingForm({...bookingForm, stylist: e.target.value})}>
                   <option value="">選擇髮型師...</option>
-                  {/* 🟢 動態顯示該門店專屬的髮型師 */}
                   {availableStylists.map(s => <option key={s} value={s}>{s}</option>)}
                 </select>
               </div>
@@ -466,7 +460,6 @@ export default function DashboardPage() {
                 <label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">4. 服務項目</label>
                 <select required disabled={!bookingForm.branch} className="w-full bg-black border border-white/10 p-4 rounded-2xl text-white text-sm outline-none focus:border-[#D4AF37]" value={bookingForm.service} onChange={e => setBookingForm({...bookingForm, service: e.target.value})}>
                   <option value="">選擇服務項目...</option>
-                  {/* 🟢 動態顯示該門店專屬與跨店通用的服務 */}
                   {availableServices.map(s => <option key={s} value={s}>{s}</option>)}
                 </select>
               </div>
@@ -489,7 +482,7 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* 🟢 History Modal (完整還原版) */}
+      {/* History Modal */}
       {showHistory && (
         <div className="fixed inset-0 bg-black/90 z-50 flex flex-col justify-end backdrop-blur-sm">
           <div className="bg-[#121212] w-full h-[85vh] rounded-t-[40px] p-8 overflow-hidden flex flex-col border-t border-white/10 shadow-[0_-10px_50px_rgba(0,0,0,0.5)]">
@@ -499,38 +492,63 @@ export default function DashboardPage() {
             </div>
             <div className="flex-1 overflow-y-auto space-y-4 no-scrollbar pb-10">
               {transactions.map((tx) => (
-                <div key={tx.id} className="bg-black/50 p-6 rounded-3xl border border-white/5 flex justify-between items-center hover:border-white/20 transition-colors">
+                <div key={tx.id} className="bg-black/50 p-6 rounded-3xl border border-white/5 flex justify-between items-center gap-4 hover:border-white/20 transition-colors">
                   <div>
-                    <p className="text-white font-bold flex items-center gap-2">
-                      {tx.type === 'topup' ? '門市增值 (Top-up)' : 
-                       tx.type === 'buy_package' ? `購買套票: ${tx.packageName}` : 
-                       tx.type === 'deduct_package' ? `扣抵套票: ${tx.packageName}` : 
-                       tx.type === 'admin_adjustment' ? `系統手動發放 (${tx.note})` : 
-                       tx.service}
+                    <div className="text-white font-bold flex flex-wrap items-center gap-2">
+                      <span>
+                        {tx.type === 'topup' ? '門市增值 (Top-up)' : 
+                         tx.type === 'buy_package' ? `購買套票: ${tx.packageName}` : 
+                         tx.type === 'deduct_package' ? `扣抵套票: ${tx.packageName}` : 
+                         tx.type === 'deduct_points' ? 'T-Point 積分折抵' :
+                         tx.type === 'admin_adjustment' ? `系統調整 (${tx.note || '無備註'})` : 
+                         tx.service}
+                      </span>
                        
-                      {/* 🟢 顯示消費門店 */}
-                      {tx.branch && <span className="text-[8px] border border-gray-600 text-gray-400 px-1.5 py-0.5 rounded font-bold uppercase tracking-widest">📍 {tx.branch}</span>}
-                    </p>
-                    <p className="text-[10px] text-gray-500 mt-1 uppercase tracking-widest">{new Date(tx.timestamp).toLocaleString()}</p>
+                      {/* 顯示消費門店 */}
+                      {tx.branch && tx.branch !== 'ALL' && (
+                        <span className="text-[9px] border border-gray-600 text-gray-400 px-1.5 py-0.5 rounded font-bold uppercase tracking-widest">
+                          📍 {tx.branch}
+                        </span>
+                      )}
+
+                      {/* 顯示負責髮型師 */}
+                      {tx.stylist && (
+                        <span className="text-[9px] bg-[#D4AF37]/15 border border-[#D4AF37]/30 text-[#D4AF37] px-2 py-0.5 rounded font-bold tracking-widest">
+                          ✂️ {tx.stylist}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[10px] text-gray-500 mt-1.5 uppercase tracking-widest">{new Date(tx.timestamp).toLocaleString('zh-HK')}</p>
                     
-                    {/* 🟢 顯示積分 (包含升級贈送的積分) */}
+                    {/* 顯示積分變動 (獲得或折抵) */}
                     {tx.pointsAdded > 0 && (
                       <p className="text-[10px] text-[#D4AF37] font-bold mt-1">
-                        獲得 {tx.pointsAdded} 積分 
-                        {tx.upgradeBonusAdded > 0 && <span className="text-purple-400 ml-1">(含升級獎勵 +{tx.upgradeBonusAdded})</span>}
+                        獲得 {roundMoney(tx.pointsAdded)} 積分 
+                        {tx.upgradeBonusAdded > 0 && <span className="text-purple-400 ml-1">(含升級獎勵 +{roundMoney(tx.upgradeBonusAdded)})</span>}
+                      </p>
+                    )}
+                    {tx.pointsAdded < 0 && (
+                      <p className="text-[10px] text-gray-400 font-bold mt-1">
+                        積分變動 {roundMoney(tx.pointsAdded)} PTS
                       </p>
                     )}
                   </div>
-                  <div className="text-right">
-                    <p className={`text-xl font-black ${tx.type === 'topup' ? 'text-green-400' : tx.type === 'buy_package' || tx.type === 'deduct_package' ? 'text-purple-400' : tx.type === 'admin_adjustment' && tx.tDollarAdded > 0 ? 'text-green-400' : 'text-white'}`}>
-                      {tx.type === 'topup' ? `+$${tx.tDollarAdded}` : 
+                  <div className="text-right shrink-0">
+                    <p className={`text-xl font-black ${
+                      tx.type === 'topup' ? 'text-green-400' : 
+                      tx.type === 'buy_package' || tx.type === 'deduct_package' ? 'text-purple-400' : 
+                      tx.type === 'deduct_points' ? 'text-blue-400' :
+                      tx.type === 'admin_adjustment' && tx.tDollarAdded > 0 ? 'text-green-400' : 'text-white'
+                    }`}>
+                      {tx.type === 'topup' ? `+$${roundMoney(tx.tDollarAdded)}` : 
                        tx.type === 'buy_package' ? `+${tx.gridsAdded} 格` :
                        tx.type === 'deduct_package' ? `-${tx.deductedGrids} 格` :
-                       tx.type === 'admin_adjustment' && tx.tDollarAdded !== 0 ? (tx.tDollarAdded > 0 ? `+$${tx.tDollarAdded}` : `-$${Math.abs(tx.tDollarAdded)}`) :
-                       tx.amount > 0 ? `-$${tx.amount}` : ''}
+                       tx.type === 'deduct_points' ? `-${roundMoney(tx.pointsDeducted)} PTS` :
+                       tx.type === 'admin_adjustment' && tx.tDollarAdded !== 0 ? (tx.tDollarAdded > 0 ? `+$${roundMoney(tx.tDollarAdded)}` : `-$${roundMoney(Math.abs(tx.tDollarAdded))}`) :
+                       tx.amount > 0 ? `-$${roundMoney(tx.amount)}` : ''}
                     </p>
-                    {tx.type === 'deduct' && tx.discountRate < 1 && (
-                      <p className="text-[10px] text-green-400 mt-1">{tx.discountRate * 10} 折優惠</p>
+                    {(tx.type === 'deduct' || tx.type === 'member_cash') && tx.discountRate < 1 && (
+                      <p className="text-[10px] text-green-400 mt-1">{roundMoney(tx.discountRate * 10)} 折優惠</p>
                     )}
                   </div>
                 </div>
