@@ -3,12 +3,23 @@
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { doc, getDoc, setDoc, collection, query, where, getDocs, addDoc } from 'firebase/firestore'; 
+import { doc, getDoc, setDoc, collection, query, where, getDocs, addDoc, writeBatch } from 'firebase/firestore'; 
 import { auth, db } from '@/lib/firebase';
 import { QRCodeSVG } from 'qrcode.react';
 
 // 防止浮點數運算誤差的數值四捨五入工具
 const roundMoney = (val) => Math.round((Number(val) || 0) * 100) / 100;
+
+// 產生電話號碼比對變體（相容 +852 與無國碼格式）
+const getPhoneVariants = (rawPhone) => {
+  const trimmed = String(rawPhone || '').trim();
+  if (!trimmed) return { normalized: '', variants: [] };
+  const digitsOnly = trimmed.replace(/[^0-9]/g, '');
+  const local8 = digitsOnly.startsWith('852') && digitsOnly.length > 8 ? digitsOnly.slice(3) : digitsOnly;
+  const normalized = local8.length === 8 ? `+852${local8}` : (trimmed.startsWith('+') ? trimmed : `+852${local8}`);
+  const variants = [...new Set([trimmed, local8, `+852${local8}`, normalized])].filter(Boolean);
+  return { normalized, variants };
+};
 
 export default function DashboardPage() {
   const router = useRouter();
@@ -29,11 +40,10 @@ export default function DashboardPage() {
 
   // 預約系統狀態
   const [showBooking, setShowBooking] = useState(false);
-  const [rawStaff, setRawStaff] = useState([]); // 儲存包含門店資訊的完整員工名單
-  const [branches, setBranches] = useState([]); // 儲存門店清單
-  const [servicesData, setServicesData] = useState([]); // 儲存完整的服務資料 (含門店)
+  const [rawStaff, setRawStaff] = useState([]);
+  const [branches, setBranches] = useState([]);
+  const [servicesData, setServicesData] = useState([]);
   
-  // 預約表單加入 branch 欄位
   const [bookingForm, setBookingForm] = useState({ branch: '', date: '', time: '', stylist: '', service: '' });
   const [bookingLoading, setBookingLoading] = useState(false);
   const [bookedSlots, setBookedSlots] = useState([]); 
@@ -65,23 +75,141 @@ export default function DashboardPage() {
             setDiscount(Number(userData.discount) || 1);
             setPackageBalances(userData.packageBalances || {});
           } else {
+            // 首次手機 OTP 登入：自動搜尋門市是否已預先建立同電話會員檔案，若有則無損認領並合併資產，防止產生分身空帳號
             const defaultExpiry = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
-            await setDoc(userDocRef, {
-              phoneNumber: currentUser.phoneNumber,
-              tDollarBalance: 0, 
-              points: 0,
-              totalTopUp: 0,     
-              tier: '基本會員 (Basic)',
-              discount: 1,
-              tDollarExpiry: defaultExpiry,
-              status: 'active',
-              createdAt: new Date().toISOString(),
-              role: 'member',
-              packageBalances: {} 
-            });
-            setBalance(0);
-            setPoints(0);
-            setExpiryDate(defaultExpiry);
+            const { normalized: normPhone, variants: phoneVars } = getPhoneVariants(currentUser.phoneNumber);
+            let existingDocs = [];
+
+            if (phoneVars.length > 0) {
+              const dupQ = query(collection(db, 'users'), where('phoneNumber', 'in', phoneVars));
+              const dupSnap = await getDocs(dupQ);
+              existingDocs = dupSnap.docs.filter(d => d.id !== currentUser.uid && (d.data().role === 'member' || !d.data().role));
+            }
+
+            if (existingDocs.length > 0) {
+              let mergedTDollar = 0;
+              let mergedPoints = 0;
+              let mergedTotalTopUp = 0;
+              let mergedBranchBalances = {};
+              let mergedPackages = {};
+              let bestDiscount = 1;
+              let bestTier = '基本會員 (Basic)';
+              let chosenName = '';
+              let chosenBranch = 'ALL';
+              let chosenNotes = '';
+              let earliestCreated = new Date().toISOString();
+              let isAnySuspended = false;
+
+              existingDocs.forEach(d => {
+                const data = d.data();
+                if (data.status === 'suspended') isAnySuspended = true;
+                mergedTDollar = roundMoney(mergedTDollar + Number(data.tDollarBalance || 0));
+                mergedPoints = roundMoney(mergedPoints + Number(data.points || 0));
+                mergedTotalTopUp = roundMoney(mergedTotalTopUp + Number(data.totalTopUp || 0));
+
+                if (data.branchBalances && Object.keys(data.branchBalances).length > 0) {
+                  Object.entries(data.branchBalances).forEach(([b, v]) => {
+                    mergedBranchBalances[b] = roundMoney((mergedBranchBalances[b] || 0) + Number(v || 0));
+                  });
+                } else if (Number(data.tDollarBalance || 0) > 0 && data.branch && data.branch !== 'ALL') {
+                  mergedBranchBalances[data.branch] = roundMoney((mergedBranchBalances[data.branch] || 0) + Number(data.tDollarBalance || 0));
+                }
+
+                Object.entries(data.packageBalances || {}).forEach(([k, v]) => {
+                  mergedPackages[k] = (mergedPackages[k] || 0) + Number(v || 0);
+                });
+
+                if (Number(data.discount || 1) < bestDiscount) {
+                  bestDiscount = Number(data.discount);
+                  bestTier = data.tier || bestTier;
+                } else if (bestTier === '基本會員 (Basic)' && data.tier && data.tier !== '基本會員 (Basic)') {
+                  bestTier = data.tier;
+                }
+
+                if (!chosenName && data.name) chosenName = data.name;
+                if (chosenBranch === 'ALL' && data.branch && data.branch !== 'ALL') chosenBranch = data.branch;
+                if (data.notes) chosenNotes = chosenNotes ? `${chosenNotes}\n${data.notes}` : data.notes;
+                if (data.createdAt && data.createdAt < earliestCreated) earliestCreated = data.createdAt;
+              });
+
+              if (isAnySuspended) {
+                alert("⚠️ 您的帳戶已被暫停使用。如有疑問請聯繫門市人員。");
+                await signOut(auth);
+                router.push('/login');
+                return;
+              }
+
+              const claimedData = {
+                name: chosenName,
+                phoneNumber: normPhone || currentUser.phoneNumber,
+                tDollarBalance: mergedTDollar,
+                branchBalances: mergedBranchBalances,
+                points: mergedPoints,
+                totalTopUp: mergedTotalTopUp,
+                tier: bestTier,
+                discount: bestDiscount,
+                tDollarExpiry: defaultExpiry,
+                status: 'active',
+                createdAt: earliestCreated,
+                migratedAt: new Date().toISOString(),
+                role: 'member',
+                branch: chosenBranch,
+                notes: chosenNotes,
+                packageBalances: mergedPackages
+              };
+
+              try {
+                // 原子批次寫入：建立正式 UID 檔案並移除門市舊臨時 ID 檔案
+                const claimBatch = writeBatch(db);
+                claimBatch.set(userDocRef, claimedData);
+                existingDocs.forEach(oldDoc => {
+                  claimBatch.delete(doc(db, 'users', oldDoc.id));
+                });
+                await claimBatch.commit();
+
+                // 順便將舊臨時 ID 名下的交易單 userId 歸戶至正式 UID（不阻塞畫面，若權限受限則略過，查詢層亦有電話雙重索引兜底）
+                for (const oldDoc of existingDocs) {
+                  const oldTxSnap = await getDocs(query(collection(db, 'transactions'), where('userId', '==', oldDoc.id)));
+                  if (!oldTxSnap.empty && oldTxSnap.size <= 450) {
+                    const txBatch = writeBatch(db);
+                    oldTxSnap.docs.forEach(tDoc => {
+                      txBatch.update(doc(db, 'transactions', tDoc.id), { userId: currentUser.uid });
+                    });
+                    await txBatch.commit();
+                  }
+                }
+              } catch (claimErr) {
+                // 若 Firestore Rules 限制客戶端 delete，至少確保當前 UID 成功寫入合併後資產
+                console.warn("舊檔清理受權限限制，改為單獨寫入正式檔案:", claimErr);
+                await setDoc(userDocRef, claimedData, { merge: true });
+              }
+
+              setBalance(mergedTDollar);
+              setPoints(mergedPoints);
+              setExpiryDate(defaultExpiry);
+              setTier(bestTier);
+              setDiscount(bestDiscount);
+              setPackageBalances(mergedPackages);
+            } else {
+              await setDoc(userDocRef, {
+                phoneNumber: normPhone || currentUser.phoneNumber,
+                tDollarBalance: 0, 
+                branchBalances: {},
+                points: 0,
+                totalTopUp: 0,     
+                tier: '基本會員 (Basic)',
+                discount: 1,
+                tDollarExpiry: defaultExpiry,
+                status: 'active',
+                createdAt: new Date().toISOString(),
+                role: 'member',
+                branch: 'ALL',
+                packageBalances: {} 
+              });
+              setBalance(0);
+              setPoints(0);
+              setExpiryDate(defaultExpiry);
+            }
           }
           fetchBookingData();
           fetchMyAppointments(currentUser.phoneNumber);
@@ -114,8 +242,12 @@ export default function DashboardPage() {
   };
 
   const fetchMyAppointments = async (phone) => {
+    if (!phone) return;
     const today = new Date().toISOString().split('T')[0];
-    const q = query(collection(db, 'appointments'), where('phoneNumber', '==', phone), where('status', '==', 'pending'));
+    const { variants } = getPhoneVariants(phone);
+    const q = variants.length > 0
+      ? query(collection(db, 'appointments'), where('phoneNumber', 'in', variants), where('status', '==', 'pending'))
+      : query(collection(db, 'appointments'), where('phoneNumber', '==', phone), where('status', '==', 'pending'));
     const snap = await getDocs(q);
     const upcoming = snap.docs.map(d => ({id: d.id, ...d.data()})).filter(app => app.date >= today).sort((a,b) => a.date.localeCompare(b.date));
     setMyAppointments(upcoming);
@@ -147,9 +279,10 @@ export default function DashboardPage() {
     }
     setBookingLoading(true);
     try {
+      const { normalized } = getPhoneVariants(user.phoneNumber);
       await addDoc(collection(db, "appointments"), {
         userId: user.uid, 
-        phoneNumber: user.phoneNumber, 
+        phoneNumber: normalized || user.phoneNumber, 
         ...bookingForm,
         status: "pending", 
         createdAt: new Date().toISOString()
@@ -170,16 +303,30 @@ export default function DashboardPage() {
     alert(`【兌換提示】\n請向店員出示此畫面以兌換「${item.name}」。\n(實際扣點功能將由店員 POS 機操作)`);
   };
 
+  // 雙重索引查詢 (userId + 電話變體去重)，並過濾掉內部助手獎金紀錄
   const loadHistory = async () => {
     setShowHistory(true);
-    const q = query(collection(db, 'transactions'), where('userId', '==', user.uid));
-    const snap = await getDocs(q);
-    // 過濾掉內部助手獎金紀錄 (assistant_bonus / 助手服務)，不對客人顯示
-    const txData = snap.docs
-      .map(doc => ({ id: doc.id, ...doc.data() }))
-      .filter(tx => tx.type !== 'assistant_bonus' && tx.service !== '助手服務')
-      .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
-    setTransactions(txData);
+    try {
+      const queries = [
+        getDocs(query(collection(db, 'transactions'), where('userId', '==', user.uid)))
+      ];
+      if (user?.phoneNumber) {
+        const { variants } = getPhoneVariants(user.phoneNumber);
+        variants.forEach(p => {
+          queries.push(getDocs(query(collection(db, 'transactions'), where('phoneNumber', '==', p))));
+        });
+      }
+      const snaps = await Promise.all(queries);
+      const txMap = new Map();
+      snaps.forEach(s => s.docs.forEach(d => txMap.set(d.id, { id: d.id, ...d.data() })));
+
+      const txData = Array.from(txMap.values())
+        .filter(tx => tx.type !== 'assistant_bonus' && tx.service !== '助手服務')
+        .sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
+      setTransactions(txData);
+    } catch (e) {
+      console.error("載入消費紀錄失敗:", e);
+    }
   };
 
   const handleSignOut = async () => {
@@ -191,7 +338,6 @@ export default function DashboardPage() {
 
   const activePackages = Object.entries(packageBalances).filter(([_, grids]) => grids > 0);
 
-  // 動態過濾：依據客人選擇的門市，只顯示該門市與跨店支援的髮型師及服務
   const availableStylists = bookingForm.branch 
     ? [...new Set(rawStaff.filter(s => s.branch === bookingForm.branch || s.branch === 'ALL').map(s => s.name))]
     : [];
@@ -408,8 +554,6 @@ export default function DashboardPage() {
             <h3 className="text-2xl font-black text-white italic mb-8 border-b border-white/10 pb-4">Reservation</h3>
             
             <form onSubmit={handleBooking} className="space-y-6">
-              
-              {/* 第一步：選擇門市 */}
               <div className="space-y-2">
                 <label className="text-[10px] font-bold text-[#D4AF37] uppercase tracking-widest">1. 選擇預約門市</label>
                 <select 
@@ -423,7 +567,6 @@ export default function DashboardPage() {
                 </select>
               </div>
 
-              {/* 第二步：日期與設計師 */}
               <div className={`space-y-2 transition-opacity ${!bookingForm.branch ? 'opacity-30 pointer-events-none' : 'opacity-100'}`}>
                 <label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">2. 日期與設計師</label>
                 <input type="date" required disabled={!bookingForm.branch} min={new Date().toISOString().split('T')[0]} className="w-full bg-black border border-white/10 p-4 rounded-2xl text-white outline-none focus:border-[#D4AF37] mb-3" value={bookingForm.date} onChange={e => setBookingForm({...bookingForm, date: e.target.value})} />
@@ -434,7 +577,6 @@ export default function DashboardPage() {
                 </select>
               </div>
 
-              {/* 第三步：可用時間 */}
               {bookingForm.date && bookingForm.stylist && bookingForm.branch && (
                 <div className="space-y-2 animate-fade-in">
                   <label className="text-[10px] font-bold text-[#D4AF37] uppercase tracking-widest">3. 選擇時段</label>
@@ -455,7 +597,6 @@ export default function DashboardPage() {
                 </div>
               )}
 
-              {/* 第四步：服務項目 */}
               <div className={`space-y-2 pt-2 transition-opacity ${!bookingForm.branch ? 'opacity-30 pointer-events-none' : 'opacity-100'}`}>
                 <label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">4. 服務項目</label>
                 <select required disabled={!bookingForm.branch} className="w-full bg-black border border-white/10 p-4 rounded-2xl text-white text-sm outline-none focus:border-[#D4AF37]" value={bookingForm.service} onChange={e => setBookingForm({...bookingForm, service: e.target.value})}>
@@ -504,14 +645,12 @@ export default function DashboardPage() {
                          tx.service}
                       </span>
                        
-                      {/* 顯示消費門店 */}
                       {tx.branch && tx.branch !== 'ALL' && (
                         <span className="text-[9px] border border-gray-600 text-gray-400 px-1.5 py-0.5 rounded font-bold uppercase tracking-widest">
                           📍 {tx.branch}
                         </span>
                       )}
 
-                      {/* 顯示負責髮型師 */}
                       {tx.stylist && (
                         <span className="text-[9px] bg-[#D4AF37]/15 border border-[#D4AF37]/30 text-[#D4AF37] px-2 py-0.5 rounded font-bold tracking-widest">
                           ✂️ {tx.stylist}
@@ -520,7 +659,6 @@ export default function DashboardPage() {
                     </div>
                     <p className="text-[10px] text-gray-500 mt-1.5 uppercase tracking-widest">{new Date(tx.timestamp).toLocaleString('zh-HK')}</p>
                     
-                    {/* 顯示積分變動 (獲得或折抵) */}
                     {tx.pointsAdded > 0 && (
                       <p className="text-[10px] text-[#D4AF37] font-bold mt-1">
                         獲得 {roundMoney(tx.pointsAdded)} 積分 
