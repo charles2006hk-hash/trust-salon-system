@@ -8,11 +8,14 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { Toaster, toast } from 'react-hot-toast';
 
 export default function MemberRecordsPage() {
-  const { id } = useParams();
+  const params = useParams();
+  // 相容 Next.js 各版本動態路由參數讀取
+  const memberId = Array.isArray(params?.id) ? params.id[0] : params?.id;
   const router = useRouter();
 
   const [loading, setLoading] = useState(true);
   const [member, setMember] = useState(null);
+  const [duplicateCount, setDuplicateCount] = useState(0); // 偵測是否有重複電話檔案
   const [activeTab, setActiveTab] = useState('topup'); // 'topup' | 'consume'
   const [allLogs, setAllLogs] = useState([]);
 
@@ -21,55 +24,94 @@ export default function MemberRecordsPage() {
   const itemsPerPage = 20;
 
   useEffect(() => {
+    if (!memberId) return;
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (!user) return router.push('/login');
-      const uSnap = await getDoc(doc(db, 'users', user.uid));
-      if (uSnap.exists() && uSnap.data().role === 'member') {
-        toast.error("⛔ 權限不足");
-        return router.push('/dashboard');
+      try {
+        const uSnap = await getDoc(doc(db, 'users', user.uid));
+        if (uSnap.exists() && uSnap.data().role === 'member') {
+          toast.error("⛔ 權限不足");
+          return router.push('/dashboard');
+        }
+        await fetchMemberAndLogs(memberId);
+      } catch (err) {
+        console.error("Auth check error:", err);
+        setLoading(false);
       }
-      fetchMemberAndLogs();
     });
     return () => unsubscribe();
-  }, [id]);
+  }, [memberId]);
 
-  // 切換 Tab 時重置回第 1 頁
   useEffect(() => {
     setCurrentPage(1);
   }, [activeTab]);
 
-  const fetchMemberAndLogs = async () => {
+  const fetchMemberAndLogs = async (targetId) => {
     setLoading(true);
     try {
-      const memberSnap = await getDoc(doc(db, 'users', id));
+      const memberSnap = await getDoc(doc(db, 'users', targetId));
       if (!memberSnap.exists()) {
         toast.error("找不到此會員資料");
         return router.push('/admin/users');
       }
-      setMember({ id: memberSnap.id, ...memberSnap.data() });
+      const mData = { id: memberSnap.id, ...memberSnap.data() };
+      setMember(mData);
 
-      // 單一條件查詢避免觸發 Firestore 複合索引報錯，於前端排序與分頁
-      const q = query(collection(db, 'transactions'), where('userId', '==', id));
-      const txSnap = await getDocs(q);
-      const logs = txSnap.docs
-        .map(d => ({ id: d.id, ...d.data() }))
-        .sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
+      // 建立多重查詢條件：同時涵蓋 userId 與電話號碼（相容 +852 與純號碼及歷史舊單）
+      const queries = [
+        getDocs(query(collection(db, 'transactions'), where('userId', '==', targetId)))
+      ];
 
-      setAllLogs(logs);
+      const rawPhone = mData.phoneNumber ? String(mData.phoneNumber).trim() : '';
+      let phoneVariants = [];
+      if (rawPhone && rawPhone !== 'Walk-in (無提供電話)') {
+        const cleanPhone = rawPhone.replace(/^\+852/, '').trim();
+        phoneVariants = [...new Set([rawPhone, cleanPhone, `+852${cleanPhone}`])].filter(Boolean);
+
+        phoneVariants.forEach(p => {
+          queries.push(getDocs(query(collection(db, 'transactions'), where('phoneNumber', '==', p))));
+        });
+
+        // 順便檢查 users 表是否有重複電話的分身帳號，提醒管理員
+        const dupSnap = await getDocs(query(collection(db, 'users'), where('phoneNumber', 'in', phoneVariants)));
+        if (dupSnap.size > 1) {
+          setDuplicateCount(dupSnap.size);
+        }
+      }
+
+      const snapshots = await Promise.all(queries);
+
+      // 以 Transaction Document ID 進行 Map 去重合併
+      const txMap = new Map();
+      snapshots.forEach(snap => {
+        snap.docs.forEach(d => {
+          txMap.set(d.id, { id: d.id, ...d.data() });
+        });
+      });
+
+      const mergedLogs = Array.from(txMap.values()).sort(
+        (a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()
+      );
+
+      setAllLogs(mergedLogs);
     } catch (error) {
-      console.error(error);
-      toast.error("讀取紀錄失敗");
+      console.error("Fetch records error:", error);
+      toast.error("讀取紀錄失敗：" + error.message);
     } finally {
       setLoading(false);
     }
   };
 
-  // 篩選 Tab 1 (充值紀錄) 與 Tab 2 (消費紀錄)
+  // Tab 1：充值與購買套票紀錄
   const topupLogs = allLogs.filter(
-    tx => tx.type === 'topup' || (tx.type === 'admin_adjustment' && Number(tx.tDollarAdded) > 0)
+    tx => tx.type === 'topup' ||
+          tx.type === 'buy_package' ||
+          (tx.type === 'admin_adjustment' && Number(tx.tDollarAdded) > 0)
   );
+
+  // Tab 2：消費紀錄（排除內部 assistant_bonus 助手獎金單）
   const consumeLogs = allLogs.filter(
-    tx => ['deduct', 'member_cash', 'deduct_package', 'deduct_points'].includes(tx.type) ||
+    tx => ['deduct', 'member_cash', 'walkin_cash', 'deduct_package', 'deduct_points'].includes(tx.type) ||
           (tx.type === 'admin_adjustment' && Number(tx.tDollarAdded) < 0)
   );
 
@@ -86,7 +128,6 @@ export default function MemberRecordsPage() {
       <Toaster position="top-right" />
       <div className="max-w-6xl mx-auto">
         
-        {/* 返回與標題 */}
         <div className="flex items-center justify-between mb-6">
           <button
             onClick={() => router.push('/admin/users')}
@@ -99,7 +140,16 @@ export default function MemberRecordsPage() {
           </span>
         </div>
 
-        {/* 頂部：會員基本資料卡片 */}
+        {/* 若偵測到資料庫有重複電話帳號，主動提示管理員 */}
+        {duplicateCount > 1 && (
+          <div className="mb-6 bg-amber-950/40 border border-amber-500/40 p-4 rounded-2xl flex items-center gap-3 text-xs text-amber-300">
+            <i className="fa-solid fa-triangle-exclamation text-amber-400 text-base"></i>
+            <span>
+              系統偵測到此電話號碼共有 <strong>{duplicateCount}</strong> 個重複會員檔案。本頁已自動為您合併顯示該電話的所有歷史交易；建議稍後於「用戶與權限」搜尋電話並清理多餘空帳號。
+            </span>
+          </div>
+        )}
+
         {member && (
           <div className="bg-[#121212] p-6 md:p-8 rounded-[32px] border border-[#D4AF37]/30 mb-8 shadow-2xl grid grid-cols-1 md:grid-cols-5 gap-6 items-center">
             <div className="md:col-span-2">
@@ -128,7 +178,6 @@ export default function MemberRecordsPage() {
           </div>
         )}
 
-        {/* Tab 切換標籤 */}
         <div className="flex gap-2 mb-6 bg-[#121212] p-1.5 rounded-2xl border border-white/5 inline-flex">
           <button
             onClick={() => setActiveTab('topup')}
@@ -148,7 +197,6 @@ export default function MemberRecordsPage() {
           </button>
         </div>
 
-        {/* 資料表格 */}
         <div className="bg-[#121212] rounded-[32px] border border-white/5 overflow-hidden shadow-2xl">
           <div className="overflow-x-auto">
             {activeTab === 'topup' ? (
@@ -156,6 +204,7 @@ export default function MemberRecordsPage() {
                 <thead>
                   <tr className="text-[10px] text-gray-500 uppercase tracking-widest border-b border-white/10 bg-black/30">
                     <th className="p-5 font-bold">操作日期時間</th>
+                    <th className="p-5 font-bold">類型 / 付款方式</th>
                     <th className="p-5 font-bold text-right">充值金額</th>
                     <th className="p-5 font-bold text-right">充值後 T-DOLLAR 新餘額</th>
                     <th className="p-5 font-bold">操作店鋪</th>
@@ -168,6 +217,13 @@ export default function MemberRecordsPage() {
                       <td className="p-5 font-mono text-xs text-gray-400">
                         {tx.timestamp ? new Date(tx.timestamp).toLocaleString('zh-HK') : '--'}
                       </td>
+                      <td className="p-5 text-xs text-gray-300">
+                        {tx.type === 'buy_package'
+                          ? `🎫 購買套票：${tx.packageName} (+${tx.gridsAdded}格)`
+                          : tx.type === 'admin_adjustment'
+                          ? `🔧 手動調整 (${tx.note || '無備註'})`
+                          : `💰 儲值 (${tx.paymentMethod || 'Cash'})`}
+                      </td>
                       <td className="p-5 font-mono font-bold text-green-400 text-right">
                         +${Math.round(Number(tx.tDollarAdded || tx.amountPaidHKD || 0)).toLocaleString()}
                       </td>
@@ -179,7 +235,7 @@ export default function MemberRecordsPage() {
                     </tr>
                   ))}
                   {paginatedList.length === 0 && (
-                    <tr><td colSpan="5" className="p-12 text-center text-gray-600 font-bold">尚無充值紀錄</td></tr>
+                    <tr><td colSpan="6" className="p-12 text-center text-gray-600 font-bold">尚無充值紀錄</td></tr>
                   )}
                 </tbody>
               </table>
@@ -205,11 +261,13 @@ export default function MemberRecordsPage() {
                       <td className="p-5 font-mono font-bold text-white text-right">
                         {tx.type === 'deduct_package'
                           ? `-${tx.deductedGrids || 1} 次`
+                          : tx.type === 'deduct_points'
+                          ? `-${Math.round(Number(tx.pointsDeducted || 0))} PTS`
                           : `-$${Math.round(Number(tx.amount || Math.abs(tx.tDollarAdded || 0))).toLocaleString()}`}
                       </td>
                       <td className="p-5 font-bold text-gray-200">
                         {tx.service || tx.packageName || '一般消費'}
-                        {tx.stylist && <span className="ml-2 text-[10px] text-[#D4AF37] bg-white/5 px-2 py-0.5 rounded">{tx.stylist}</span>}
+                        {tx.stylist && <span className="ml-2 text-[10px] text-[#D4AF37] bg-white/5 px-2 py-0.5 rounded">✂️ {tx.stylist}</span>}
                       </td>
                       <td className="p-5 font-mono font-bold text-[#D4AF37] text-right">
                         {tx.balanceAfter !== undefined ? `$${Math.round(Number(tx.balanceAfter)).toLocaleString()}` : '--'}
@@ -217,7 +275,7 @@ export default function MemberRecordsPage() {
                       <td className="p-5 text-xs font-bold text-gray-300">{tx.branch || '未指定'}</td>
                       <td className="p-5 text-xs text-gray-400">{tx.operatorName || tx.stylist || '--'}</td>
                       <td className="p-5 text-xs text-gray-500">
-                        {tx.note || (tx.type === 'member_cash' ? '現金/刷卡結帳' : tx.type === 'deduct_package' ? '套票扣次' : '--')}
+                        {tx.note || (tx.type === 'member_cash' ? '現金/刷卡結帳' : tx.type === 'deduct_package' ? '套票扣次' : tx.type === 'deduct' ? 'T-Dollar 扣帳' : '--')}
                       </td>
                     </tr>
                   ))}
@@ -229,7 +287,6 @@ export default function MemberRecordsPage() {
             )}
           </div>
 
-          {/* 分頁導覽列 */}
           {totalPages > 1 && (
             <div className="p-4 px-6 border-t border-white/10 flex justify-between items-center bg-black/20">
               <p className="text-[10px] text-gray-500 font-bold uppercase tracking-widest">
