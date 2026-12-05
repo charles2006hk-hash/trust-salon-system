@@ -7,6 +7,20 @@ import { collection, getDocs, doc, updateDoc, addDoc, setDoc, query, where, dele
 import { onAuthStateChanged, sendPasswordResetEmail } from 'firebase/auth'; 
 import { Toaster, toast } from 'react-hot-toast';
 
+// 防止浮點數運算誤差的數值四捨五入工具
+const roundMoney = (val) => Math.round((Number(val) || 0) * 100) / 100;
+
+// 統一正規化香港電話號碼格式（預設補齊 +852）並產出比對變體
+const getPhoneVariants = (rawPhone) => {
+  const trimmed = String(rawPhone || '').trim();
+  if (!trimmed) return { normalized: '', variants: [] };
+  const digitsOnly = trimmed.replace(/[^0-9]/g, '');
+  const local8 = digitsOnly.startsWith('852') && digitsOnly.length > 8 ? digitsOnly.slice(3) : digitsOnly;
+  const normalized = local8.length === 8 ? `+852${local8}` : (trimmed.startsWith('+') ? trimmed : `+852${local8}`);
+  const variants = [...new Set([trimmed, local8, `+852${local8}`, normalized])].filter(Boolean);
+  return { normalized, variants };
+};
+
 export default function UserManagementPage() {
   const router = useRouter();
   const [users, setUsers] = useState([]);
@@ -95,12 +109,26 @@ export default function UserManagementPage() {
     }
   };
 
+  // 雙重索引查詢 (userId + 電話變體去重)，徹底解決分身帳號或舊單漏單問題
   const fetchUserJourney = async (user) => {
     setHistoryModal({ isOpen: true, logs: [], loading: true, targetUser: user });
     try {
-      const q = query(collection(db, "transactions"), where("userId", "==", user.id));
-      const snap = await getDocs(q);
-      const logs = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+      const queries = [
+        getDocs(query(collection(db, "transactions"), where("userId", "==", user.id)))
+      ];
+      if (user.phoneNumber) {
+        const { variants } = getPhoneVariants(user.phoneNumber);
+        variants.forEach(p => {
+          queries.push(getDocs(query(collection(db, "transactions"), where("phoneNumber", "==", p))));
+        });
+      }
+      const snaps = await Promise.all(queries);
+      const txMap = new Map();
+      snaps.forEach(s => s.docs.forEach(d => txMap.set(d.id, { id: d.id, ...d.data() })));
+
+      const logs = Array.from(txMap.values())
+        .filter(tx => tx.type !== 'assistant_bonus')
+        .sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
       setHistoryModal(prev => ({ ...prev, logs, loading: false }));
     } catch (e) {
       toast.error("讀取歷史紀錄失敗");
@@ -150,9 +178,24 @@ export default function UserManagementPage() {
 
   const handleCreateUser = async (e) => {
     e.preventDefault();
-    const toastId = toast.loading("正在同步建立系統帳號...");
+    const toastId = toast.loading("正在檢查並建立系統帳號...");
     
     try {
+      const { normalized: formattedPhone, variants: phoneVariants } = getPhoneVariants(newUser.phone);
+
+      // 防呆攔截：若填寫了電話號碼，強制檢查資料庫是否已存在相同號碼的檔案
+      if (phoneVariants.length > 0) {
+        const dupQ = query(collection(db, "users"), where("phoneNumber", "in", phoneVariants));
+        const dupSnap = await getDocs(dupQ);
+        if (!dupSnap.empty) {
+          const existUser = dupSnap.docs[0].data();
+          return toast.error(
+            `⚠️ 此電話號碼已存在於系統中！\n登記姓名：${existUser.name || '未命名'} (${existUser.branch || 'ALL'})\n請直接搜尋該號碼操作，避免重複建檔。`,
+            { id: toastId, duration: 6000 }
+          );
+        }
+      }
+
       let finalUid = null;
       let loginEmail = newUser.email; 
 
@@ -187,13 +230,20 @@ export default function UserManagementPage() {
         finalUid = data.localId;
       }
 
+      const initTDollar = roundMoney(newUser.tDollar);
+      const targetBranch = newUser.branch || 'ALL';
+      const initBranchBalances = (initTDollar > 0 && targetBranch !== 'ALL')
+        ? { [targetBranch]: initTDollar }
+        : {};
+
       const userData = {
-        name: newUser.name,
-        phoneNumber: newUser.phone,
+        name: newUser.name.trim(),
+        phoneNumber: formattedPhone,
         email: loginEmail || '', 
         role: newUser.role,
-        tDollarBalance: Number(newUser.tDollar),
-        points: Number(newUser.points),
+        tDollarBalance: initTDollar,
+        branchBalances: initBranchBalances,
+        points: roundMoney(newUser.points),
         tier: newUser.tier || '基本會員 (Basic)',
         discount: Number(newUser.discount) || 1,
         totalTopUp: 0, 
@@ -202,7 +252,7 @@ export default function UserManagementPage() {
         status: 'active',
         notes: '',
         isFirstLogin: true, 
-        branch: newUser.branch || 'ALL'
+        branch: targetBranch
       };
 
       if (newUser.tier !== '基本會員 (Basic)') {
@@ -212,7 +262,7 @@ export default function UserManagementPage() {
 
       if (finalUid) {
         await setDoc(doc(db, "users", finalUid), userData);
-        toast.success(`員工帳號建立成功！\n登入電話：${newUser.phone}\n登入密碼：${newUser.password}`, { id: toastId, duration: 6000 });
+        toast.success(`員工帳號建立成功！\n登入電話：${formattedPhone}\n登入密碼：${newUser.password}`, { id: toastId, duration: 6000 });
       } else {
         await addDoc(collection(db, "users"), userData);
         toast.success("客戶檔案建立成功！", { id: toastId });
@@ -223,7 +273,7 @@ export default function UserManagementPage() {
       fetchUsers();
       
     } catch (error) {
-      let errMsg = "建立失敗";
+      let errMsg = "建立失敗：" + error.message;
       if (error.message.includes('EMAIL_EXISTS')) errMsg = "此電話號碼已經被註冊過系統帳號了";
       toast.error(errMsg, { id: toastId });
     }
@@ -248,7 +298,7 @@ export default function UserManagementPage() {
           const tx = d.data();
           if (tx.stylist && user.name && tx.stylist.includes(user.name)) {
             count++;
-            rev += Number(tx.amount || 0);
+            rev = roundMoney(rev + Number(tx.amount || 0));
           }
         });
         setStaffStats({ clientCount: count, revenue: rev });
@@ -266,6 +316,7 @@ export default function UserManagementPage() {
 
     const toastId = toast.loading(`正在將【${selectedUser.name}】的業績、套票與資產轉移至新電話憑證...`);
     try {
+      const { normalized: formattedPhone } = getPhoneVariants(migratePhone);
       const loginEmail = MASTER_EMAIL.replace('@', `+${cleanPhone}@`);
 
       const apiKey = auth.app.options.apiKey;
@@ -281,7 +332,7 @@ export default function UserManagementPage() {
       const { id, ...oldDataWithoutId } = selectedUser; 
       const migratedData = {
         ...oldDataWithoutId,
-        phoneNumber: migratePhone,
+        phoneNumber: formattedPhone,
         email: loginEmail,
         isFirstLogin: true, 
         branch: migrateBranch 
@@ -304,12 +355,24 @@ export default function UserManagementPage() {
     setIsSaving(true);
     const toastId = toast.loading("儲存設定中...");
     try {
+      const { normalized: formattedPhone, variants: phoneVariants } = getPhoneVariants(selectedUser.phoneNumber);
+
+      // 修改電話時亦檢查是否與其他會員重複
+      if (phoneVariants.length > 0) {
+        const dupQ = query(collection(db, "users"), where("phoneNumber", "in", phoneVariants));
+        const dupSnap = await getDocs(dupQ);
+        const otherDup = dupSnap.docs.find(d => d.id !== selectedUser.id);
+        if (otherDup) {
+          setIsSaving(false);
+          return toast.error(`⚠️ 電話號碼與另一位用戶【${otherDup.data().name || '未命名'}】重複！`, { id: toastId });
+        }
+      }
+
       await updateDoc(doc(db, "users", selectedUser.id), {
-        name: selectedUser.name || '',
-        phoneNumber: selectedUser.phoneNumber || '',
+        name: (selectedUser.name || '').trim(),
+        phoneNumber: formattedPhone,
         email: selectedUser.email || '',
         branch: selectedUser.branch || 'ALL', 
-        // 支援直接修改會員等級與連動折扣
         tier: selectedUser.tier || '基本會員 (Basic)',
         discount: Number(selectedUser.discount) || 1,
         ...(currentAdminRole === 'admin' ? { role: selectedUser.role } : {}),
@@ -350,8 +413,8 @@ export default function UserManagementPage() {
     e.preventDefault();
     if (currentAdminRole !== 'admin') return toast.error("⛔ 權限不足：僅限老闆操作此功能");
     
-    const pts = Number(adjustForm.points) || 0;
-    const td = Number(adjustForm.tDollar) || 0;
+    const pts = roundMoney(adjustForm.points);
+    const td = roundMoney(adjustForm.tDollar);
     if (pts === 0 && td === 0) return toast.error("請輸入要調整的數值");
 
     const isConfirm = window.confirm(`確認要進行以下調整嗎？\n\n積分變動: ${pts > 0 ? '+'+pts : pts} PTS\nT-Dollar變動: ${td > 0 ? '+$'+td : td < 0 ? '-$'+Math.abs(td) : '$0'}\n備註: ${adjustForm.note || '無'}`);
@@ -364,15 +427,40 @@ export default function UserManagementPage() {
         const uDoc = await tx.get(userRef);
         const data = uDoc.data();
 
-        // 防止浮點數運算誤差
-        const newPoints = Math.round(((Number(data.points) || 0) + pts) * 100) / 100;
-        const newTDollar = Math.round(((Number(data.tDollarBalance) || 0) + td) * 100) / 100;
+        const newPoints = roundMoney((Number(data.points) || 0) + pts);
+        const newTDollar = roundMoney((Number(data.tDollarBalance) || 0) + td);
 
         if (newPoints < 0 || newTDollar < 0) throw new Error("扣除失敗：資產不能小於 0");
 
-        tx.update(userRef, { points: newPoints, tDollarBalance: newTDollar });
+        // 同步維護 branchBalances 分店子錢包一致性
+        let bb = { ...(data.branchBalances || {}) };
+        const originB = (data.branch && data.branch !== 'ALL') ? data.branch : '大埔店';
+        if (td !== 0) {
+          if (Object.keys(bb).length === 0) {
+            if (newTDollar > 0) bb[originB] = newTDollar;
+          } else if (td > 0) {
+            bb[originB] = roundMoney((Number(bb[originB]) || 0) + td);
+          } else {
+            let needDeduct = Math.abs(td);
+            const order = [originB, ...Object.keys(bb).filter(k => k !== originB)];
+            for (const bKey of order) {
+              if (needDeduct <= 0) break;
+              const avail = roundMoney(bb[bKey] || 0);
+              if (avail > 0) {
+                const take = Math.min(avail, needDeduct);
+                bb[bKey] = roundMoney(avail - take);
+                needDeduct = roundMoney(needDeduct - take);
+              }
+            }
+          }
+        }
+
+        tx.update(userRef, {
+          points: newPoints,
+          tDollarBalance: newTDollar,
+          ...(td !== 0 ? { branchBalances: bb } : {})
+        });
         
-        // 同步寫入 balanceAfter 與 operatorName 供「檢視紀錄」詳情頁稽核
         tx.set(doc(collection(db, "transactions")), {
           userId: selectedUser.id, 
           phoneNumber: selectedUser.phoneNumber || '未提供號碼', 
@@ -547,11 +635,11 @@ export default function UserManagementPage() {
                     <div className="flex items-center gap-4">
                       <div className="group">
                         <p className="text-[9px] text-gray-500 uppercase tracking-widest mb-1">T-Dollar</p>
-                        <p className="text-[#D4AF37] font-bold font-mono">${u.tDollarBalance || 0}</p>
+                        <p className="text-[#D4AF37] font-bold font-mono">${roundMoney(u.tDollarBalance || 0)}</p>
                       </div>
                       <div className="group">
                         <p className="text-[9px] text-gray-500 uppercase tracking-widest mb-1">Points</p>
-                        <p className="text-white font-bold font-mono">{u.points || 0}</p>
+                        <p className="text-white font-bold font-mono">{roundMoney(u.points || 0)}</p>
                       </div>
                     </div>
                   </td>
@@ -578,7 +666,6 @@ export default function UserManagementPage() {
                     </select>
                   </td>
                   <td className="p-6 text-right flex justify-end gap-2 items-center">
-                     {/* 會員獨立紀錄詳情頁入口（所有內部角色皆可檢視） */}
                      {u.role === 'member' && (
                        <button
                          onClick={() => router.push(`/admin/users/${u.id}/records`)}
@@ -671,7 +758,7 @@ export default function UserManagementPage() {
                 </div>
                 <div className="space-y-1">
                   <label className="text-[10px] text-[#D4AF37] font-bold uppercase tracking-widest">{newUser.role !== 'member' ? '登入電話號碼 (必填)' : '電話號碼'}</label>
-                  <input type="tel" required={newUser.role !== 'member'} value={newUser.phone} onChange={e => setNewUser({...newUser, phone: e.target.value})} className={`w-full bg-black border p-3 rounded-xl text-white outline-none focus:border-[#D4AF37] ${newUser.role !== 'member' ? 'border-[#D4AF37]/50' : 'border-white/10'}`} placeholder="輸入完整號碼..." />
+                  <input type="tel" required={newUser.role !== 'member'} value={newUser.phone} onChange={e => setNewUser({...newUser, phone: e.target.value})} className={`w-full bg-black border p-3 rounded-xl text-white outline-none focus:border-[#D4AF37] ${newUser.role !== 'member' ? 'border-[#D4AF37]/50' : 'border-white/10'}`} placeholder="輸入 8 碼或 +852..." />
                 </div>
               </div>
 
@@ -689,7 +776,7 @@ export default function UserManagementPage() {
                     >
                       <option value="基本會員 (Basic)">基本會員 (Basic) - 無折扣</option>
                       {tiersList.map(t => (
-                        <option key={t.id} value={t.name}>{t.name} - {t.discount * 10}折</option>
+                        <option key={t.id} value={t.name}>{t.name} - {roundMoney(t.discount * 10)}折</option>
                       ))}
                     </select>
                   </div>
@@ -852,7 +939,6 @@ export default function UserManagementPage() {
                     </select>
                   </div>
 
-                  {/* 會員等級與折扣編輯選單 */}
                   <div className="space-y-1 md:col-span-2">
                     <label className="text-[10px] text-purple-400 font-bold uppercase tracking-widest ml-1">修改會員等級 (Tier & Discount)</label>
                     <select 
@@ -865,7 +951,7 @@ export default function UserManagementPage() {
                     >
                       <option value="基本會員 (Basic)">基本會員 (Basic) - 無折扣</option>
                       {tiersList.map(t => (
-                        <option key={t.id} value={t.name}>{t.name} - {t.discount * 10}折</option>
+                        <option key={t.id} value={t.name}>{t.name} - {roundMoney(t.discount * 10)}折</option>
                       ))}
                     </select>
                   </div>
@@ -1036,7 +1122,7 @@ export default function UserManagementPage() {
                           ${log.type === 'topup' ? 'bg-green-500/20 text-green-400' : 
                             log.type === 'buy_package' ? 'bg-blue-500/20 text-blue-400' : 
                             log.type === 'deduct_package' ? 'bg-purple-500/20 text-purple-400' : 'bg-[#D4AF37]/20 text-[#D4AF37]'}`}>
-                          {log.type === 'topup' ? '💰 儲值/贈送' : log.type === 'buy_package' ? '🎫 購買套票' : log.type === 'deduct_package' ? '✂️ 扣次核銷' : '💳 扣額消費'}
+                          {log.type === 'topup' ? '💰 儲值/贈送' : log.type === 'buy_package' ? '🎫 購買套票' : log.type === 'deduct_package' ? '✂️ 扣次核銷' : log.type === 'admin_adjustment' ? '🔧 系統調整' : '💳 扣額消費'}
                         </span>
                         <span className="text-[10px] text-gray-500 font-mono">{new Date(log.timestamp).toLocaleString('zh-HK', {month: 'short', day:'numeric', hour:'2-digit', minute:'2-digit'})}</span>
                       </div>
@@ -1044,23 +1130,30 @@ export default function UserManagementPage() {
                       <p className="text-base font-bold text-white mb-3 leading-snug">
                         {log.type === 'topup' ? `收取 ${log.paymentMethod || '系統'} $${log.amountPaidHKD || log.tDollarAdded}` : 
                          log.type === 'buy_package' ? `購買 ${log.packageName}` : 
-                         log.type === 'deduct_package' ? `核銷 ${log.packageName}` : (log.service || '一般消費')}
+                         log.type === 'deduct_package' ? `核銷 ${log.packageName}` :
+                         log.type === 'admin_adjustment' ? (log.note || '手動資產調整') : (log.service || '一般消費')}
                       </p>
                       
                       <div className="flex justify-between items-end text-xs text-gray-500 bg-white/5 p-3 rounded-xl">
-                         <span><i className="fa-solid fa-user-tie mr-2"></i>{log.stylist || 'System'}</span>
+                         <span><i className="fa-solid fa-user-tie mr-2"></i>{log.stylist || log.operatorName || 'System'}</span>
                          
                          <span className="font-mono font-black text-right text-sm">
                            {log.type === 'topup' && (
                              <>
-                               {log.pointsAdded > log.tDollarAdded && <span className="text-purple-400 block mb-1 text-xs">🎁 贈 {log.pointsAdded - log.tDollarAdded} 積分</span>}
+                               {log.pointsAdded > 0 && <span className="text-purple-400 block mb-1 text-xs">🎁 +{roundMoney(log.pointsAdded)} PTS</span>}
                                {log.giftPackageAdded && <span className="text-pink-400 block mb-1 text-xs">🎁 贈 {log.giftPackageAdded}</span>}
-                               <span className="text-green-400">+$${log.tDollarAdded}</span>
+                               <span className="text-green-400">+${roundMoney(log.tDollarAdded)}</span>
                              </>
                            )}
                            {log.type === 'buy_package' && <span className="text-blue-400">+{log.gridsAdded} 次</span>}
                            {log.type === 'deduct_package' && <span className="text-purple-400">-{log.deductedGrids} 次</span>}
-                           {(log.type === 'deduct' || log.type === 'walkin_cash') && <span className="text-[#D4AF37]">-${log.amount}</span>}
+                           {log.type === 'admin_adjustment' && (
+                             <span className={log.tDollarAdded >= 0 ? 'text-green-400' : 'text-red-400'}>
+                               {log.tDollarAdded !== 0 ? `${log.tDollarAdded > 0 ? '+' : ''}$${roundMoney(log.tDollarAdded)} ` : ''}
+                               {log.pointsAdded !== 0 ? `(${log.pointsAdded > 0 ? '+' : ''}${roundMoney(log.pointsAdded)} PTS)` : ''}
+                             </span>
+                           )}
+                           {['deduct', 'walkin_cash', 'member_cash'].includes(log.type) && <span className="text-[#D4AF37]">-${roundMoney(log.amount)}</span>}
                          </span>
                       </div>
                     </div>
