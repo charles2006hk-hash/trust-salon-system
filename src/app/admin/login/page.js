@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { signInWithEmailAndPassword, onAuthStateChanged, updatePassword } from 'firebase/auth'; 
 import { doc, getDoc, updateDoc } from 'firebase/firestore'; 
 import { auth, db } from '@/lib/firebase';
@@ -8,51 +8,78 @@ import { useRouter } from 'next/navigation';
 import { toast, Toaster } from 'react-hot-toast';
 import Link from 'next/link';
 
+const STAFF_ROLES = ['admin', 'manager', 'staff', 'reception'];
+const MASTER_EMAIL = "trustsalon.taipo@gmail.com";
+
 export default function AdminLoginPage() {
+  const router = useRouter();
+  // 鎖定手動登入與改密流程，防止 onAuthStateChanged 中途搶先觸發跳轉
+  const isSubmittingRef = useRef(false);
+
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [pageChecking, setPageChecking] = useState(true);
-  const router = useRouter();
 
-  // 密碼眼睛控制狀態
+  // 密碼顯示切換狀態
   const [showPassword, setShowPassword] = useState(false);
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
-  // 首次登入智能攔截與強制改密碼狀態
+  // 首次登入強制改密碼狀態
   const [isForcingChange, setIsForcingChange] = useState(false);
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [pendingUserCredential, setPendingUserCredential] = useState(null);
 
-  const MASTER_EMAIL = "trustsalon.taipo@gmail.com";
+  // 正規化員工電話：自動剝除誤填或瀏覽器自動帶入的 852 / +852 國碼前綴
+  const normalizeStaffPhone = (rawInput) => {
+    let digits = String(rawInput || '').replace(/[^0-9]/g, '');
+    if (digits.startsWith('852') && digits.length > 8) {
+      digits = digits.slice(3);
+    }
+    return digits;
+  };
 
-  // 智慧檢查：如果他已經登入了，直接把他送進大後台
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (isSubmittingRef.current) return;
+
       if (user) {
         try {
-          const docRef = doc(db, 'users', user.uid);
-          const docSnap = await getDoc(docRef);
+          const docSnap = await getDoc(doc(db, 'users', user.uid));
           
           if (docSnap.exists()) {
             const userData = docSnap.data();
+
+            // 1. 優先檢查角色：若一般會員誤入員工通道，直接導回客端 Dashboard，絕不觸發員工改密視窗
+            if (!STAFF_ROLES.includes(userData.role)) {
+              router.replace('/dashboard');
+              return;
+            }
+
+            // 2. 資安攔截：若該員工已被停權 (suspended)，強制登出並阻斷存取
+            if (userData.status === 'suspended') {
+              await auth.signOut();
+              toast.error("⛔ 您的員工帳號已被停用，請聯繫管理員");
+              setPageChecking(false);
+              return;
+            }
             
-            // 🌟 如果這帳號是第一次登入，直接開啟強改視窗，並【中斷】跳轉後台！
-            if (userData.isFirstLogin !== false) {
+            // 3. 首次登入攔截：開啟改密視窗並中斷自動跳轉
+            if (userData.isFirstLogin === true) {
               setPendingUserCredential({ user });
               setIsForcingChange(true);
               setPageChecking(false);
               return; 
             }
             
-            if (userData.role !== 'member') {
-              router.replace('/admin'); 
-              return;
-            }
+            router.replace('/admin'); 
+            return;
           }
-        } catch (e) { console.error(e); }
+        } catch (e) {
+          console.error("狀態檢查失敗:", e);
+        }
       }
       setPageChecking(false);
     });
@@ -61,53 +88,70 @@ export default function AdminLoginPage() {
 
   const handleLogin = async (e) => {
     e.preventDefault();
-    if (!phone || !password) return toast.error("請輸入完整登入資訊");
+    const cleanPhone = normalizeStaffPhone(phone);
+    const cleanPassword = password.trim();
+
+    if (!cleanPhone || cleanPhone.length < 8) {
+      return toast.error("請輸入有效的員工電話號碼（8 位數）");
+    }
+    if (!cleanPassword) {
+      return toast.error("請輸入登入密碼");
+    }
 
     setLoading(true);
+    isSubmittingRef.current = true;
     const toastId = toast.loading("正在驗證安全憑證...");
 
     try {
-      const cleanPhone = phone.replace(/[^0-9]/g, '');
-      const cleanPassword = password.trim();
-      
-      if (!cleanPhone || cleanPhone.length < 8) {
-        setLoading(false);
-        return toast.error("請輸入有效的電話號碼", { id: toastId });
-      }
+      // 支援標準員工電話映射信箱；若輸入值本身含 @ 則相容母信箱直接登入
+      const loginEmail = phone.includes('@') 
+        ? phone.trim() 
+        : MASTER_EMAIL.replace('@', `+${cleanPhone}@`);
 
-      const loginEmail = MASTER_EMAIL.replace('@', `+${cleanPhone}@`);
       const userCredential = await signInWithEmailAndPassword(auth, loginEmail, cleanPassword);
-      
-      const docRef = doc(db, 'users', userCredential.user.uid);
-      const docSnap = await getDoc(docRef);
+      const docSnap = await getDoc(doc(db, 'users', userCredential.user.uid));
 
-      if (docSnap.exists()) {
-        const userData = docSnap.data();
-        
-        if (!userData.role || userData.role === 'member') {
-          toast.error("權限不足：此入口僅限內部員工使用", { id: toastId });
-          await auth.signOut();
-          setLoading(false);
-          return;
-        }
-        
-        // 🌟 發現是首次登入，立刻拉起視窗，絕對不執行 router.push
-        if (userData.isFirstLogin !== false) {
-          setPendingUserCredential(userCredential);
-          setIsForcingChange(true);
-          toast.dismiss(toastId);
-          setLoading(false);
-          return;
-        }
-
-        toast.success("驗證成功！正在啟動系統...", { id: toastId });
-        router.push('/admin'); 
-      } else {
-        throw new Error("找不到對應的員工檔案");
+      if (!docSnap.exists()) {
+        await auth.signOut();
+        toast.error("找不到對應的員工檔案，請聯繫老闆開通權限", { id: toastId });
+        return;
       }
+
+      const userData = docSnap.data();
+      
+      // 阻擋非內部員工角色
+      if (!STAFF_ROLES.includes(userData.role)) {
+        await auth.signOut();
+        toast.error("⛔ 權限不足：此入口僅限內部員工使用", { id: toastId });
+        return;
+      }
+
+      // 阻擋已離職/停權員工
+      if (userData.status === 'suspended') {
+        await auth.signOut();
+        toast.error("⛔ 此員工帳號已被停權，無法登入系統", { id: toastId });
+        return;
+      }
+      
+      // 首次登入強制改密引導
+      if (userData.isFirstLogin === true) {
+        setPendingUserCredential(userCredential);
+        setIsForcingChange(true);
+        toast.dismiss(toastId);
+        return;
+      }
+
+      toast.success("驗證成功！正在啟動系統...", { id: toastId });
+      router.push('/admin'); 
     } catch (error) {
       console.error(error);
-      toast.error("登入失敗：電話號碼或密碼錯誤", { id: toastId });
+      if (error.code === 'auth/too-many-requests') {
+        toast.error("嘗試次數過多，帳號暫時鎖定，請稍後再試", { id: toastId });
+      } else {
+        toast.error("登入失敗：電話號碼或密碼錯誤", { id: toastId });
+      }
+    } finally {
+      isSubmittingRef.current = false;
       setLoading(false);
     }
   };
@@ -117,24 +161,27 @@ export default function AdminLoginPage() {
     const cleanNewPassword = newPassword.trim();
     const cleanConfirmPassword = confirmPassword.trim();
 
-    if (cleanNewPassword.length < 6) return toast.error('密碼長度必須至少為 6 個字元。');
-    if (cleanNewPassword !== cleanConfirmPassword) return toast.error('兩次輸入的新密碼不一致。');
+    if (cleanNewPassword.length < 6) return toast.error('新密碼長度必須至少為 6 個字元');
+    if (password && cleanNewPassword === password.trim()) return toast.error('新密碼不能與初始密碼相同');
+    if (cleanNewPassword !== cleanConfirmPassword) return toast.error('兩次輸入的新密碼不一致');
 
     setLoading(true);
+    isSubmittingRef.current = true;
     const toastId = toast.loading("正在安全加密並更新您的個人密碼...");
 
     try {
       const currentUser = pendingUserCredential?.user || auth.currentUser;
-      if (currentUser) {
-        await updatePassword(currentUser, cleanNewPassword);
-        
-        await updateDoc(doc(db, "users", currentUser.uid), {
-          isFirstLogin: false
-        });
+      if (!currentUser) throw new Error("遺失登入狀態");
 
-        toast.success('密碼更新成功！已自動為您開通大後台權限。', { id: toastId });
-        router.push('/admin');
-      }
+      await updatePassword(currentUser, cleanNewPassword);
+      
+      await updateDoc(doc(db, "users", currentUser.uid), {
+        isFirstLogin: false,
+        updatedAt: new Date().toISOString()
+      });
+
+      toast.success('🔒 密碼更新成功！已為您開通後台權限。', { id: toastId });
+      router.push('/admin');
     } catch (err) {
       console.error(err);
       if (err.code === 'auth/requires-recent-login') {
@@ -145,31 +192,40 @@ export default function AdminLoginPage() {
       } else {
         toast.error('密碼更新失敗，請重新嘗試或聯繫系統管理員。', { id: toastId });
       }
+    } finally {
+      isSubmittingRef.current = false;
       setLoading(false);
     }
   };
 
   const handleSkipChange = async () => {
     setLoading(true);
+    isSubmittingRef.current = true;
     const toastId = toast.loading("正在加載系統資料...");
     try {
       const currentUser = pendingUserCredential?.user || auth.currentUser;
       if (currentUser) {
         await updateDoc(doc(db, "users", currentUser.uid), {
-          isFirstLogin: false
+          isFirstLogin: false,
+          updatedAt: new Date().toISOString()
         });
-        toast.success('已為您登入系統。', { id: toastId });
-        router.push('/admin');
       }
-    } catch (err) {
+      toast.success('已為您登入系統。', { id: toastId });
       router.push('/admin');
+    } catch (err) {
+      console.error(err);
+      router.push('/admin');
+    } finally {
+      isSubmittingRef.current = false;
+      setLoading(false);
     }
   };
 
-  // 🟢 專屬按鈕：讓卡在修改密碼頁面（例如重整過網頁）的員工，能安全登出並重新輸入密碼
+  // 安全重置按鈕：讓憑證逾時的員工能登出重登
   const handleReLogin = async () => {
     await auth.signOut();
     setIsForcingChange(false);
+    setPendingUserCredential(null);
     setPassword('');
     setNewPassword('');
     setConfirmPassword('');
@@ -209,7 +265,14 @@ export default function AdminLoginPage() {
                     <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
                       <i className="fa-solid fa-phone text-gray-500 text-sm"></i>
                     </div>
-                    <input type="tel" required value={phone} onChange={e => setPhone(e.target.value)} className="w-full bg-black border border-white/10 p-4 pl-12 rounded-2xl text-white outline-none focus:border-[#D4AF37] transition-colors text-sm font-mono tracking-widest" placeholder="98765432" />
+                    <input 
+                      type="tel" 
+                      required 
+                      value={phone} 
+                      onChange={e => setPhone(e.target.value)} 
+                      className="w-full bg-black border border-white/10 p-4 pl-12 rounded-2xl text-white outline-none focus:border-[#D4AF37] transition-colors text-sm font-mono tracking-widest" 
+                      placeholder="98765432" 
+                    />
                   </div>
                 </div>
 
@@ -219,7 +282,14 @@ export default function AdminLoginPage() {
                     <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
                       <i className="fa-solid fa-lock text-gray-500 text-sm"></i>
                     </div>
-                    <input type={showPassword ? "text" : "password"} required value={password} onChange={e => setPassword(e.target.value)} className="w-full bg-black border border-white/10 p-4 pl-12 pr-12 rounded-2xl text-white outline-none focus:border-[#D4AF37] transition-colors text-sm font-mono tracking-widest" placeholder="••••••••" />
+                    <input 
+                      type={showPassword ? "text" : "password"} 
+                      required 
+                      value={password} 
+                      onChange={e => setPassword(e.target.value)} 
+                      className="w-full bg-black border border-white/10 p-4 pl-12 pr-12 rounded-2xl text-white outline-none focus:border-[#D4AF37] transition-colors text-sm font-mono tracking-widest" 
+                      placeholder="••••••••" 
+                    />
                     <button type="button" onClick={() => setShowPassword(!showPassword)} className="absolute right-4 text-gray-500 hover:text-white transition-colors">
                       {showPassword ? <i className="fa-solid fa-eye-slash text-sm"></i> : <i className="fa-solid fa-eye text-sm"></i>}
                     </button>
@@ -245,7 +315,15 @@ export default function AdminLoginPage() {
                     <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
                       <i className="fa-solid fa-key text-gray-500 text-sm"></i>
                     </div>
-                    <input type={showNewPassword ? "text" : "password"} required minLength={6} className="w-full bg-black border border-white/10 p-4 pl-12 pr-12 rounded-2xl text-white outline-none focus:border-[#D4AF37] text-sm" placeholder="輸入至少 6 位數新密碼" value={newPassword} onChange={e => setNewPassword(e.target.value)} />
+                    <input 
+                      type={showNewPassword ? "text" : "password"} 
+                      required 
+                      minLength={6} 
+                      className="w-full bg-black border border-white/10 p-4 pl-12 pr-12 rounded-2xl text-white outline-none focus:border-[#D4AF37] text-sm" 
+                      placeholder="輸入至少 6 位數新密碼" 
+                      value={newPassword} 
+                      onChange={e => setNewPassword(e.target.value)} 
+                    />
                     <button type="button" onClick={() => setShowNewPassword(!showNewPassword)} className="absolute right-4 text-gray-500 hover:text-white transition-colors">
                       {showNewPassword ? <i className="fa-solid fa-eye-slash text-sm"></i> : <i className="fa-solid fa-eye text-sm"></i>}
                     </button>
@@ -258,7 +336,15 @@ export default function AdminLoginPage() {
                     <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
                       <i className="fa-solid fa-lock text-gray-500 text-sm"></i>
                     </div>
-                    <input type={showConfirmPassword ? "text" : "password"} required minLength={6} className="w-full bg-black border border-white/10 p-4 pl-12 pr-12 rounded-2xl text-white outline-none focus:border-[#D4AF37] text-sm" placeholder="再次輸入新密碼" value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)} />
+                    <input 
+                      type={showConfirmPassword ? "text" : "password"} 
+                      required 
+                      minLength={6} 
+                      className="w-full bg-black border border-white/10 p-4 pl-12 pr-12 rounded-2xl text-white outline-none focus:border-[#D4AF37] text-sm" 
+                      placeholder="再次輸入新密碼" 
+                      value={confirmPassword} 
+                      onChange={e => setConfirmPassword(e.target.value)} 
+                    />
                     <button type="button" onClick={() => setShowConfirmPassword(!showConfirmPassword)} className="absolute right-4 text-gray-500 hover:text-white transition-colors">
                       {showConfirmPassword ? <i className="fa-solid fa-eye-slash text-sm"></i> : <i className="fa-solid fa-eye text-sm"></i>}
                     </button>
@@ -276,7 +362,6 @@ export default function AdminLoginPage() {
                    </button>
                  </div>
                  
-                 {/* 🟢 重新登入按鈕 */}
                  <button type="button" onClick={handleReLogin} disabled={loading} className="text-[10px] text-gray-500 hover:text-[#D4AF37] transition-colors underline underline-offset-4 mt-2">
                    <i className="fa-solid fa-rotate-right mr-1"></i> 憑證過期或卡住？點此重新登入
                  </button>
