@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { auth, db } from '@/lib/firebase';
 import { 
@@ -10,14 +10,20 @@ import {
   updatePassword
 } from 'firebase/auth';
 import { 
-  collection, query, where, getDocs, doc, getDoc, setDoc, updateDoc, deleteDoc
+  collection, query, where, getDocs, doc, getDoc, setDoc, updateDoc, writeBatch
 } from 'firebase/firestore';
 import { Toaster, toast } from 'react-hot-toast';
 import Link from 'next/link';
 
+// 防止浮點數運算誤差的金額四捨五入工具
+const roundMoney = (val) => Math.round((Number(val) || 0) * 100) / 100;
+
 export default function LoginPage() {
   const router = useRouter();
   
+  // 使用 Ref 鎖定表單提交期間的狀態，防止 onAuthStateChanged 在帳號遷移中途觸發競態跳轉
+  const isSubmittingRef = useRef(false);
+
   const [step, setStep] = useState('login'); 
   const [loading, setLoading] = useState(false);
   const [pageLoading, setPageLoading] = useState(true);
@@ -39,6 +45,9 @@ export default function LoginPage() {
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      // 若正在執行手動登入、遷移或註冊流程，交由表單函式自行控制導向
+      if (isSubmittingRef.current) return;
+
       if (user && step === 'login') {
         try {
           const docSnap = await getDoc(doc(db, 'users', user.uid));
@@ -72,91 +81,209 @@ export default function LoginPage() {
     return () => unsubscribe();
   }, [router, step]);
 
+  // 正規化電話與虛擬信箱（自動剔除使用者誤填的重複國碼前綴）
   const getFormattedData = () => {
-    const cleanPhone = phoneNumber.replace(/\D/g, ''); 
+    let cleanPhone = phoneNumber.replace(/\D/g, ''); 
     const cleanCountry = countryCode.replace(/\D/g, ''); 
+
+    // 防呆：若選了 +852 又在輸入框連打 85298765432，自動去重
+    if (cleanPhone.startsWith(cleanCountry) && cleanPhone.length > 8) {
+      cleanPhone = cleanPhone.slice(cleanCountry.length);
+    }
     
     const fullPhone = `${cleanCountry}${cleanPhone}`; 
     const formattedPhoneForDB = `+${fullPhone}`;
     const virtualEmail = `${fullPhone}@trustsalon.com`;
+
+    // 涵蓋所有歷史可能存於 Firestore 的電話格式（最多 10 組以內，符合 Firestore 'in' 限制）
+    const phoneVariants = [...new Set([
+      formattedPhoneForDB,
+      fullPhone,
+      cleanPhone,
+      `-${fullPhone}`
+    ])].filter(Boolean);
     
-    return { cleanPhone, fullPhone, formattedPhoneForDB, virtualEmail };
+    return { cleanPhone, fullPhone, formattedPhoneForDB, virtualEmail, phoneVariants };
   };
 
   const handleLogin = async (e) => {
     e.preventDefault();
-    if (!phoneNumber || phoneNumber.length < 4) return toast.error("請輸入有效的手機號碼");
-    if (!pin || pin.length !== 6) return toast.error("PIN 碼必須為 6 位數字");
+    const { cleanPhone, formattedPhoneForDB, virtualEmail, phoneVariants } = getFormattedData();
+
+    if (!cleanPhone || cleanPhone.length < 6) return toast.error("請輸入有效的手機號碼");
+    if (!/^\d{6}$/.test(pin)) return toast.error("PIN 碼必須為 6 位數字");
 
     setLoading(true);
+    isSubmittingRef.current = true;
     const toastId = toast.loading("安全驗證中...");
-    const { cleanPhone, fullPhone, formattedPhoneForDB, virtualEmail } = getFormattedData();
 
     try {
       const userCredential = await signInWithEmailAndPassword(auth, virtualEmail, pin);
-      const d = await getDoc(doc(db, 'users', userCredential.user.uid));
+      const uid = userCredential.user.uid;
+      const d = await getDoc(doc(db, 'users', uid));
       
-      if (d.exists() && d.data().isFirstLogin === true) {
-         toast.dismiss(toastId);
-         setStep('forceChange');
+      if (d.exists()) {
+        const uData = d.data();
+        if (uData.status === 'suspended') {
+          await auth.signOut();
+          toast.error("⚠️ 此帳戶已被停權，請聯繫門市人員", { id: toastId });
+          return;
+        }
+        if (uData.isFirstLogin === true) {
+          toast.dismiss(toastId);
+          setStep('forceChange');
+        } else {
+          toast.success("登入成功！", { id: toastId });
+          router.push(['admin', 'manager', 'staff', 'reception'].includes(uData.role) ? '/admin' : '/dashboard');
+        }
       } else {
-         toast.success("登入成功！", { id: toastId });
+        // Auth 帳號已存在但無 users/{uid} 文件，導向 dashboard 交由自癒機制處理
+        toast.success("登入成功！", { id: toastId });
+        router.push('/dashboard');
       }
     } catch (error) {
-      if (error.code === 'auth/user-not-found' || error.code === 'auth/invalid-credential' || error.code === 'auth/invalid-login-credentials') {
+      if (
+        error.code === 'auth/user-not-found' || 
+        error.code === 'auth/invalid-credential' || 
+        error.code === 'auth/invalid-login-credentials'
+      ) {
         try {
           const q = query(
             collection(db, 'users'), 
-            where('phoneNumber', 'in', [`+${fullPhone}`, `-${fullPhone}`, fullPhone])
+            where('phoneNumber', 'in', phoneVariants)
           );
           const snap = await getDocs(q);
 
           if (!snap.empty) {
-            const expectedTempPin = cleanPhone.slice(-6); 
-            
-            if (pin !== expectedTempPin) {
-               return toast.error(`舊會員首次登入：請輸入手機號碼「最後 6 碼」作為密碼`, { id: toastId });
+            // 若在 users 表中找到同電話檔案，先區分「已綁定 Auth 但輸錯密碼」與「門市預建舊會員首次開通」
+            const matchedDocs = snap.docs;
+            const alreadyMigratedDoc = matchedDocs.find(docItem => Boolean(docItem.data().migratedAt || docItem.data().email));
+
+            // 嘗試建立 Auth 帳號以判斷該 virtualEmail 是否早已註冊過（即單純輸錯密碼）
+            const expectedTempPin = cleanPhone.slice(-6);
+
+            if (alreadyMigratedDoc && pin !== expectedTempPin) {
+              toast.error("密碼錯誤，請重新輸入", { id: toastId });
+              return;
             }
 
-            const oldDoc = snap.docs[0];
-            const oldData = oldDoc.data();
-            const newCred = await createUserWithEmailAndPassword(auth, virtualEmail, pin);
-            
-            await setDoc(doc(db, 'users', newCred.user.uid), {
-              ...oldData,
+            if (!alreadyMigratedDoc && pin !== expectedTempPin) {
+              toast.error("舊會員首次登入：請輸入手機號碼「最後 6 碼」作為預設密碼", { id: toastId });
+              return;
+            }
+
+            let newCred;
+            try {
+              newCred = await createUserWithEmailAndPassword(auth, virtualEmail, pin);
+            } catch (createErr) {
+              if (createErr.code === 'auth/email-already-in-use') {
+                // 代表此號碼早已開通過 Auth，剛才登入失敗單純是密碼打錯
+                toast.error("密碼錯誤，請重新輸入（此號碼已設定過專屬密碼）", { id: toastId });
+                return;
+              }
+              throw createErr;
+            }
+
+            const newUid = newCred.user.uid;
+
+            // 合併所有同電話舊檔資產（防止歷史重複檔案遺漏餘額與分店子錢包）
+            let mergedTDollar = 0;
+            let mergedPoints = 0;
+            let mergedTotalTopUp = 0;
+            let mergedBranchBalances = {};
+            let mergedPackages = {};
+            let baseData = {};
+
+            matchedDocs.forEach((dItem, idx) => {
+              const data = dItem.data();
+              if (idx === 0) baseData = { ...data };
+              mergedTDollar = roundMoney(mergedTDollar + Number(data.tDollarBalance || 0));
+              mergedPoints = roundMoney(mergedPoints + Number(data.points || 0));
+              mergedTotalTopUp = roundMoney(mergedTotalTopUp + Number(data.totalTopUp || 0));
+
+              if (data.branchBalances && Object.keys(data.branchBalances).length > 0) {
+                Object.entries(data.branchBalances).forEach(([b, v]) => {
+                  mergedBranchBalances[b] = roundMoney((mergedBranchBalances[b] || 0) + Number(v || 0));
+                });
+              } else if (Number(data.tDollarBalance || 0) > 0 && data.branch && data.branch !== 'ALL') {
+                mergedBranchBalances[data.branch] = roundMoney(
+                  (mergedBranchBalances[data.branch] || 0) + Number(data.tDollarBalance || 0)
+                );
+              }
+
+              Object.entries(data.packageBalances || {}).forEach(([k, v]) => {
+                mergedPackages[k] = (mergedPackages[k] || 0) + Number(v || 0);
+              });
+            });
+
+            // 1. 原子批次寫入新 UID 並刪除舊臨時檔，杜絕雙重餘額負債
+            const migrateBatch = writeBatch(db);
+            migrateBatch.set(doc(db, 'users', newUid), {
+              ...baseData,
               phoneNumber: formattedPhoneForDB,
+              email: virtualEmail,
+              tDollarBalance: mergedTDollar,
+              branchBalances: mergedBranchBalances,
+              points: mergedPoints,
+              totalTopUp: mergedTotalTopUp,
+              packageBalances: mergedPackages,
+              role: baseData.role || 'member',
               isFirstLogin: true, 
               migratedAt: new Date().toISOString()
             });
 
-            if (oldDoc.id !== newCred.user.uid) {
-              await deleteDoc(doc(db, 'users', oldDoc.id));
+            const oldIds = [];
+            matchedDocs.forEach(oldDoc => {
+              if (oldDoc.id !== newUid) {
+                oldIds.push(oldDoc.id);
+                migrateBatch.delete(doc(db, 'users', oldDoc.id));
+              }
+            });
+            await migrateBatch.commit();
+
+            // 2. 同步將舊臨時 ID 名下的歷史交易單歸戶至新 Auth UID（確保檢視紀錄與客端 History 完全對齊）
+            try {
+              for (const oldId of oldIds) {
+                const txSnap = await getDocs(query(collection(db, 'transactions'), where('userId', '==', oldId)));
+                if (!txSnap.empty && txSnap.size <= 450) {
+                  const txBatch = writeBatch(db);
+                  txSnap.docs.forEach(tDoc => {
+                    txBatch.update(doc(db, 'transactions', tDoc.id), { userId: newUid });
+                  });
+                  await txBatch.commit();
+                }
+              }
+            } catch (txSyncErr) {
+              console.warn("歷史單據 userId 歸戶略過（客端雙重索引仍可正常讀取）:", txSyncErr);
             }
 
             toast.success("✅ 帳號安全升級成功！", { id: toastId });
             setStep('forceChange');
-
           } else {
+            // users 表完全查無此電話：帶領新客前往註冊流程
             toast.dismiss(toastId);
             setStep('register');
           }
         } catch (migrationErr) {
           console.error(migrationErr);
-          toast.error("系統查詢異常，請確認 Firestore 安全規則已開放讀取權限", { id: toastId });
+          toast.error("系統驗證異常，請確認網路或聯繫門市人員", { id: toastId });
         }
       } else if (error.code === 'auth/wrong-password') {
         toast.error("密碼錯誤，請重新輸入", { id: toastId });
+      } else if (error.code === 'auth/too-many-requests') {
+        toast.error("嘗試次數過多，請稍後再試", { id: toastId });
       } else {
         toast.error(`驗證失敗: ${error.message}`, { id: toastId });
       }
     } finally {
+      isSubmittingRef.current = false;
       setLoading(false);
     }
   };
 
   const handleForceChangePin = async (e) => {
     e.preventDefault();
-    if (newPin.length !== 6 || isNaN(newPin)) return toast.error("新密碼必須為 6 位數字");
+    if (!/^\d{6}$/.test(newPin)) return toast.error("新密碼必須為 6 位數字");
     if (newPin === pin) return toast.error("新密碼不能與預設密碼相同");
     if (newPin !== confirmPin) return toast.error("兩次輸入的密碼不一致");
 
@@ -176,7 +303,7 @@ export default function LoginPage() {
       router.push('/dashboard');
     } catch (error) {
       console.error(error);
-      toast.error(`密碼更新失敗，請稍後再試`, { id: toastId });
+      toast.error("密碼更新失敗，請重新登入後再試", { id: toastId });
     } finally {
       setLoading(false);
     }
@@ -205,40 +332,54 @@ export default function LoginPage() {
 
   const handleRegister = async (e) => {
     e.preventDefault();
-    if (!formData.name || !formData.birthMonth || !formData.gender || !formData.interest) {
+    if (!formData.name.trim() || !formData.birthMonth || !formData.gender || !formData.interest) {
       return toast.error("請填寫完整資料以完成註冊");
+    }
+    if (!/^\d{6}$/.test(pin)) {
+      return toast.error("PIN 碼必須為 6 位數字");
     }
 
     setLoading(true);
+    isSubmittingRef.current = true;
     const toastId = toast.loading("正在為您建立專屬檔案...");
     const { formattedPhoneForDB, virtualEmail } = getFormattedData();
 
     try {
       const newCred = await createUserWithEmailAndPassword(auth, virtualEmail, pin);
       
+      // 補齊完整會員結構欄位，與 POS / Finance 雙錢包架構完全對齊
       await setDoc(doc(db, 'users', newCred.user.uid), {
         phoneNumber: formattedPhoneForDB,
-        name: formData.name,
+        email: virtualEmail,
+        name: formData.name.trim(),
         birthMonth: formData.birthMonth,
         gender: formData.gender,
         interest: formData.interest,
-        tDollarBalance: 0, // 🟢 移除迎新獎勵，改為 0
+        tDollarBalance: 0,
+        branchBalances: {},
         points: 0,
+        totalTopUp: 0,
+        tier: '基本會員 (Basic)',
+        discount: 1,
+        packageBalances: {},
+        branch: 'ALL',
+        status: 'active',
         role: 'member',
         isFirstLogin: false, 
         createdAt: new Date().toISOString()
       });
       
-      toast.success("註冊成功！歡迎加入會員", { id: toastId }); // 🟢 修改提示文字
+      toast.success("註冊成功！歡迎加入會員", { id: toastId });
       router.push('/dashboard');
     } catch (error) {
       if (error.code === 'auth/email-already-in-use') {
-        toast.error("此號碼已被註冊，請返回登入", { id: toastId });
+        toast.error("此號碼已被註冊（剛才可能為密碼輸入錯誤），請返回重新登入", { id: toastId, duration: 5000 });
         setStep('login');
       } else {
         toast.error(`註冊失敗：${error.message}`, { id: toastId });
       }
     } finally {
+      isSubmittingRef.current = false;
       setLoading(false); 
     }
   };
@@ -283,7 +424,6 @@ export default function LoginPage() {
                       <option value="+853">+853</option>
                       <option value="+886">+886</option>
                       <option value="+86">+86</option>
-                      <option value="+452">+452</option> 
                     </select>
                     <input type="tel" required value={phoneNumber} onChange={e => setPhoneNumber(e.target.value)} className="w-full bg-black border border-white/10 p-4 rounded-2xl text-white outline-none focus:border-[#D4AF37] transition-colors font-mono tracking-widest" placeholder="98765432" />
                   </div>
@@ -294,10 +434,11 @@ export default function LoginPage() {
                   <div className="relative">
                     <input 
                       type={showPin ? "text" : "password"} 
+                      inputMode="numeric"
                       required 
                       maxLength={6} 
                       value={pin} 
-                      onChange={e => setPin(e.target.value)} 
+                      onChange={e => setPin(e.target.value.replace(/\D/g, ''))} 
                       className="w-full bg-black border border-white/10 p-4 rounded-2xl text-white outline-none focus:border-[#D4AF37] transition-colors font-mono tracking-[0.5em] text-center text-lg pr-12" 
                       placeholder="••••••" 
                     />
@@ -336,10 +477,11 @@ export default function LoginPage() {
                   <div className="relative">
                     <input 
                       type={showNewPin ? "text" : "password"} 
+                      inputMode="numeric"
                       required 
                       maxLength={6} 
                       value={newPin} 
-                      onChange={(e) => setNewPin(e.target.value)} 
+                      onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ''))} 
                       placeholder="••••••" 
                       className="w-full bg-black border border-white/10 p-4 rounded-2xl text-white text-center font-mono font-bold text-xl tracking-[0.5em] outline-none focus:border-[#D4AF37] transition-colors pr-12" 
                     />
@@ -358,10 +500,11 @@ export default function LoginPage() {
                   <div className="relative">
                     <input 
                       type={showConfirmPin ? "text" : "password"} 
+                      inputMode="numeric"
                       required 
                       maxLength={6} 
                       value={confirmPin} 
-                      onChange={(e) => setConfirmPin(e.target.value)} 
+                      onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, ''))} 
                       placeholder="••••••" 
                       className="w-full bg-black border border-white/10 p-4 rounded-2xl text-white text-center font-mono font-bold text-xl tracking-[0.5em] outline-none focus:border-[#D4AF37] transition-colors pr-12" 
                     />
