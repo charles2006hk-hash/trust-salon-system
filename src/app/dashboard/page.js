@@ -3,14 +3,22 @@
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { doc, getDoc, setDoc, updateDoc, collection, query, where, getDocs, addDoc, writeBatch } from 'firebase/firestore'; 
+import { doc, getDoc, setDoc, updateDoc, collection, query, where, getDocs, addDoc, writeBatch, limit } from 'firebase/firestore'; 
 import { auth, db } from '@/lib/firebase';
 import { QRCodeSVG } from 'qrcode.react';
 
 // 防止浮點數運算誤差的數值四捨五入工具
 const roundMoney = (val) => Math.round((Number(val) || 0) * 100) / 100;
 
-// 從資料庫檔案、Auth Phone 或 Email 別名 (如 master+92219772@gmail.com) 提取電話號碼
+// 判斷是否為指定的單一 BOSS 測試帳戶
+const checkIsBossAccount = (authUser, userDocData) => {
+  if (!userDocData || userDocData.role !== 'admin') return false;
+  const email = String(authUser?.email || userDocData?.email || '').toLowerCase();
+  const name = String(userDocData?.name || '').trim().toLowerCase();
+  return email.startsWith('trustsalon.taipo+91234') || name === 'boss';
+};
+
+// 從資料庫檔案、Auth Phone 或 Email 別名提取電話號碼
 const extractPhoneFromAuth = (authUser, userDocData = null) => {
   if (userDocData?.phoneNumber) return String(userDocData.phoneNumber).trim();
   if (authUser?.phoneNumber) return String(authUser.phoneNumber).trim();
@@ -41,6 +49,12 @@ export default function DashboardPage() {
   const [memberPhone, setMemberPhone] = useState('');
   const [linkedUserIds, setLinkedUserIds] = useState([]);
   
+  // BOSS 專屬測試預覽狀態
+  const [isBossTester, setIsBossTester] = useState(false);
+  const [testMembersList, setTestMembersList] = useState([]);
+  const [selectedTestMemberId, setSelectedTestMemberId] = useState('');
+  const [memberSearchFilter, setMemberSearchFilter] = useState('');
+
   const [balance, setBalance] = useState(0);
   const [points, setPoints] = useState(0); 
   const [expiryDate, setExpiryDate] = useState(null); 
@@ -68,6 +82,23 @@ export default function DashboardPage() {
   const [rewardsList, setRewardsList] = useState([]);
   const [tiersList, setTiersList] = useState([]); 
 
+  // 掛載指定會員資料至畫面的共用函式（供 BOSS 切換測試對象使用）
+  const applyMemberView = (targetId, targetData) => {
+    const { normalized } = getPhoneVariants(targetData.phoneNumber || '');
+    const tPhone = normalized || targetData.phoneNumber || '';
+    setMemberPhone(tPhone);
+    setLinkedUserIds([targetId]);
+    setBalance(roundMoney(targetData.tDollarBalance || 0));
+    setPoints(roundMoney(targetData.points || 0));
+    setExpiryDate(targetData.tDollarExpiry || null);
+    setTier(targetData.tier || '基本會員 (Basic)');
+    setDiscount(Number(targetData.discount) || 1);
+    setPackageBalances(targetData.packageBalances || {});
+    setTransactions([]);
+    setShowHistory(false);
+    fetchMyAppointments(tPhone);
+  };
+
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
       if (currentUser) {
@@ -77,24 +108,61 @@ export default function DashboardPage() {
           const userDocSnap = await getDoc(userDocRef);
           const selfData = userDocSnap.exists() ? userDocSnap.data() : null;
 
-          // 提取真實電話號碼（支援 Email 別名登入解析）
+          // =========================================================
+          // 🛠️ 專屬 BOSS 測試模式攔截：僅此單一 BOSS 帳戶可啟用客端模擬器
+          // =========================================================
+          if (checkIsBossAccount(currentUser, selfData)) {
+            setIsBossTester(true);
+            fetchBookingData();
+
+            // 載入會員清單供 BOSS 即時切換測試
+            const allUsersSnap = await getDocs(collection(db, 'users'));
+            const members = allUsersSnap.docs
+              .map(d => ({ id: d.id, ...d.data() }))
+              .filter(u => (u.role === 'member' || !u.role));
+            members.sort((a, b) => (Number(b.tDollarBalance) || 0) - (Number(a.tDollarBalance) || 0));
+            setTestMembersList(members);
+
+            // 若網址有指定 ?previewId=xxx 則優先載入該會員，否則預設載入第一位有餘額的會員方便測試
+            const urlParams = new URLSearchParams(window.location.search);
+            const targetPreviewId = urlParams.get('previewId');
+            const initialMember = (targetPreviewId && members.find(m => m.id === targetPreviewId)) || members[0];
+
+            if (initialMember) {
+              setSelectedTestMemberId(initialMember.id);
+              applyMemberView(initialMember.id, initialMember);
+            } else {
+              applyMemberView(currentUser.uid, selfData);
+            }
+            setLoading(false);
+            return;
+          }
+
+          // 若其他非 BOSS 的內部員工誤入 /dashboard，導回後台
+          if (selfData && ['admin', 'manager', 'staff', 'reception'].includes(selfData.role)) {
+            router.replace('/admin');
+            return;
+          }
+
+          // =========================================================
+          // 一般會員正常登入與舊檔自動認領流程
+          // =========================================================
           const detectedPhone = extractPhoneFromAuth(currentUser, selfData);
           const { normalized: normPhone, variants: phoneVars } = getPhoneVariants(detectedPhone);
           const effectivePhone = normPhone || detectedPhone;
           setMemberPhone(effectivePhone);
 
-          // 判斷當前 UID 檔案是否為先前因 phoneNumber=null 誤建的 $0 空殼檔
           const isSelfEmptyShell = selfData &&
             !selfData.phoneNumber &&
             roundMoney(selfData.tDollarBalance || 0) === 0 &&
             roundMoney(selfData.points || 0) === 0 &&
             Object.keys(selfData.packageBalances || {}).length === 0;
 
-          // 搜尋同電話的門市既有會員檔案
           let otherMemberDocs = [];
           if (phoneVars.length > 0) {
             try {
-              const dupQ = query(collection(db, 'users'), where('phoneNumber', 'in', phoneVars));
+              // 帶入 limit(5) 符合新版嚴格 Firestore Security Rules
+              const dupQ = query(collection(db, 'users'), where('phoneNumber', 'in', phoneVars), limit(5));
               const dupSnap = await getDocs(dupQ);
               otherMemberDocs = dupSnap.docs.filter(
                 d => d.id !== currentUser.uid && (d.data().role === 'member' || !d.data().role)
@@ -107,7 +175,6 @@ export default function DashboardPage() {
           const allRelatedIds = [currentUser.uid, ...otherMemberDocs.map(d => d.id)];
           setLinkedUserIds(allRelatedIds);
 
-          // 情境 A：當前 UID 尚無檔案，或為 $0 空殼檔，且找到門市已建立的主檔 ➔ 執行原子合併認領
           if ((!selfData || isSelfEmptyShell) && otherMemberDocs.length > 0) {
             const defaultExpiry = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
             let mergedTDollar = 0;
@@ -183,7 +250,6 @@ export default function DashboardPage() {
             };
 
             try {
-              // writeBatch 具原子性：寫入新檔與刪除舊檔必定同時成功或同時取消，絕不產生雙重餘額負債
               const claimBatch = writeBatch(db);
               claimBatch.set(userDocRef, claimedData);
               otherMemberDocs.forEach(oldDoc => {
@@ -192,7 +258,6 @@ export default function DashboardPage() {
               await claimBatch.commit();
               setLinkedUserIds([currentUser.uid]);
             } catch (claimErr) {
-              // 若 Security Rules 禁止客戶端刪除舊檔，不重複寫入餘額，僅在前端掛載顯示主檔真實數據
               console.warn("自動合併受權限限制，改為唯讀掛載主檔資產:", claimErr);
             }
 
@@ -202,16 +267,13 @@ export default function DashboardPage() {
             setTier(bestTier);
             setDiscount(bestDiscount);
             setPackageBalances(mergedPackages);
-          } 
-          // 情境 B：當前 UID 檔案已正常存在
-          else if (selfData) {
+          } else if (selfData) {
             if (selfData.status === 'suspended') {
               alert("⚠️ 您的帳戶已被暫停使用。如有疑問請聯繫門市人員。");
               await signOut(auth);
               router.push('/login');
               return;
             }
-            // 若舊檔缺少 phoneNumber 但已從 Email 解析出來，自動補齊電話欄位
             if (!selfData.phoneNumber && effectivePhone) {
               try {
                 await updateDoc(userDocRef, { phoneNumber: effectivePhone });
@@ -223,9 +285,7 @@ export default function DashboardPage() {
             setTier(selfData.tier || '基本會員 (Basic)');
             setDiscount(Number(selfData.discount) || 1);
             setPackageBalances(selfData.packageBalances || {});
-          } 
-          // 情境 C：全新註冊會員（無任何既有檔案）
-          else {
+          } else {
             const defaultExpiry = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
             await setDoc(userDocRef, {
               phoneNumber: effectivePhone,
@@ -259,6 +319,14 @@ export default function DashboardPage() {
     return () => unsubscribe();
   }, [router]);
 
+  const handleSelectTestMember = (memberId) => {
+    setSelectedTestMemberId(memberId);
+    const target = testMembersList.find(m => m.id === memberId);
+    if (target) {
+      applyMemberView(target.id, target);
+    }
+  };
+
   const fetchBookingData = async () => {
     const [sSnap, svSnap, rSnap, tSnap, bSnap] = await Promise.all([
       getDocs(collection(db, 'staff')), 
@@ -279,7 +347,10 @@ export default function DashboardPage() {
   };
 
   const fetchMyAppointments = async (phone) => {
-    if (!phone) return;
+    if (!phone) {
+      setMyAppointments([]);
+      return;
+    }
     try {
       const today = new Date().toISOString().split('T')[0];
       const { variants } = getPhoneVariants(phone);
@@ -315,6 +386,10 @@ export default function DashboardPage() {
 
   const handleBooking = async (e) => {
     e.preventDefault();
+    // 防止 BOSS 預覽測試時誤幫客戶寫入真實預約單
+    if (isBossTester) {
+      return alert("🛠️ 測試預覽模式：已攔截預約寫入，不會影響正式門市排班。");
+    }
     if (!bookingForm.branch || !bookingForm.date || !bookingForm.time || !bookingForm.stylist || !bookingForm.service) {
        return alert("請填寫完整預約資料");
     }
@@ -345,7 +420,6 @@ export default function DashboardPage() {
     alert(`【兌換提示】\n請向店員出示此畫面以兌換「${item.name}」。\n(實際扣點功能將由店員 POS 機操作)`);
   };
 
-  // 使用 Promise.allSettled 進行多鍵值容錯查詢，避免單一條件權限受阻導致整頁空白
   const loadHistory = async () => {
     setShowHistory(true);
     try {
@@ -355,7 +429,7 @@ export default function DashboardPage() {
         queryTasks.push(getDocs(query(collection(db, 'transactions'), where('userId', '==', id))));
       });
 
-      const targetPhone = memberPhone || extractPhoneFromAuth(user);
+      const targetPhone = memberPhone || (!isBossTester ? extractPhoneFromAuth(user) : '');
       if (targetPhone) {
         const { variants } = getPhoneVariants(targetPhone);
         variants.forEach(p => {
@@ -369,12 +443,9 @@ export default function DashboardPage() {
       results.forEach((res) => {
         if (res.status === 'fulfilled') {
           res.value.docs.forEach(d => txMap.set(d.id, { id: d.id, ...d.data() }));
-        } else {
-          console.warn("[Dashboard History] 部分查詢條件被規則攔截:", res.reason?.message || res.reason);
         }
       });
 
-      // 過濾掉內部助手獎金紀錄 (assistant_bonus / 助手服務)
       const txData = Array.from(txMap.values())
         .filter(tx => tx.type !== 'assistant_bonus' && tx.service !== '助手服務')
         .sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
@@ -400,16 +471,64 @@ export default function DashboardPage() {
     ? [...new Set(servicesData.filter(s => !s.branch || s.branch === bookingForm.branch || s.branch === 'ALL').map(s => s.name))]
     : [];
 
+  // 篩選 BOSS 測試選單中的會員
+  const filteredTestMembers = testMembersList.filter(m => {
+    if (!memberSearchFilter.trim()) return true;
+    const q = memberSearchFilter.toLowerCase();
+    return (m.name || '').toLowerCase().includes(q) || (m.phoneNumber || '').includes(q);
+  });
+
   return (
     <div className="bg-[#080808] min-h-screen pb-32 font-sans text-gray-200 selection:bg-[#D4AF37] selection:text-black">
       <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" />
       
-      <header className="px-6 py-8 flex justify-between items-start border-b border-white/5 bg-[#121212]/50 backdrop-blur-md sticky top-0 z-40">
+      {/* 🛠️ 僅單一 BOSS 帳戶可見的頂部測試模擬控制列 */}
+      {isBossTester && (
+        <div className="bg-emerald-950/95 border-b border-emerald-500/40 px-4 py-3 sticky top-0 z-50 backdrop-blur-md shadow-xl">
+          <div className="max-w-md mx-auto space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] font-black text-emerald-400 uppercase tracking-widest flex items-center gap-1.5">
+                <i className="fa-solid fa-flask"></i> BOSS 專屬客戶端預覽模式（唯讀安全沙盒）
+              </span>
+              <button
+                onClick={() => router.push('/admin')}
+                className="text-[10px] bg-emerald-500 text-black font-black px-2.5 py-1 rounded-lg hover:bg-emerald-400 transition"
+              >
+                返回 TRUST OS 後台
+              </button>
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={memberSearchFilter}
+                onChange={e => setMemberSearchFilter(e.target.value)}
+                placeholder="搜尋姓名/電話..."
+                className="w-28 bg-black/80 border border-emerald-500/30 rounded-xl px-3 py-1.5 text-xs text-white outline-none focus:border-emerald-400"
+              />
+              <select
+                value={selectedTestMemberId}
+                onChange={e => handleSelectTestMember(e.target.value)}
+                className="flex-1 bg-black/80 border border-emerald-500/30 rounded-xl px-3 py-1.5 text-xs text-emerald-300 font-bold outline-none focus:border-emerald-400"
+              >
+                {filteredTestMembers.map(m => (
+                  <option key={m.id} value={m.id}>
+                    {m.name || '未命名'} ({m.phoneNumber || '無電話'}) — ${roundMoney(m.tDollarBalance || 0)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <header className={`px-6 py-8 flex justify-between items-start border-b border-white/5 bg-[#121212]/50 backdrop-blur-md ${isBossTester ? '' : 'sticky top-0'} z-40`}>
         <div className="flex flex-col">
             <h1 className="text-2xl font-black tracking-widest text-white italic">TRUST<span className="text-[#D4AF37] not-italic">.</span></h1>
             <p className="text-[10px] text-gray-500 uppercase tracking-widest mt-1">歡迎回來，尊貴的會員</p>
         </div>
-        <button onClick={handleSignOut} className="text-[10px] text-gray-400 hover:text-white border border-white/10 px-4 py-2 rounded-full transition uppercase tracking-widest bg-black">登出</button>
+        {!isBossTester && (
+          <button onClick={handleSignOut} className="text-[10px] text-gray-400 hover:text-white border border-white/10 px-4 py-2 rounded-full transition uppercase tracking-widest bg-black">登出</button>
+        )}
       </header>
 
       <main className="max-w-md mx-auto px-6 mt-8 space-y-12">
@@ -449,17 +568,6 @@ export default function DashboardPage() {
               </div>
             </div>
           </div>
-
-          {/* 暫時隱藏有效期提示區塊（待日後確認積分兌換有效期規則後可隨時解除註解）
-          {expiryDate && (
-            <div className="mt-6 p-3 rounded-xl border relative z-10 flex items-center gap-3 bg-white/5 border-white/5 text-gray-400">
-               <i className="fa-solid fa-circle-exclamation text-lg"></i>
-               <div className="text-xs">
-                  <p>餘額與積分有效期至：{new Date(expiryDate).toLocaleDateString()}</p>
-               </div>
-            </div>
-          )}
-          */}
         </div>
 
         {/* 我的預約 */}
