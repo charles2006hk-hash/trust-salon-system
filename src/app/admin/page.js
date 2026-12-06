@@ -6,6 +6,14 @@ import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { doc, getDoc } from 'firebase/firestore'; 
 import { auth, db } from '@/lib/firebase';
 
+// 🔒 嚴格鎖定指定的單一測試用 Boss 帳戶（其他 admin 亦不可見）
+const checkIsBossTestAccount = (userData) => {
+  if (!userData || userData.role !== 'admin') return false;
+  const email = String(userData.email || '').toLowerCase();
+  const name = String(userData.name || '').trim().toLowerCase();
+  return email.startsWith('trustsalon.taipo+91234') || name === 'boss';
+};
+
 export default function AdminHub() {
   const router = useRouter();
   const [userData, setUserData] = useState(null);
@@ -20,18 +28,34 @@ export default function AdminHub() {
           
           if (docSnap.exists()) {
             const data = docSnap.data();
+
+            // 阻擋一般會員進入後台
             if (!data.role || data.role === 'member') {
               alert("⚠️ 權限不足：您是普通會員，系統將自動跳轉至會員中心。");
-              router.push('/dashboard');
+              router.replace('/dashboard');
               return;
             }
-            setUserData(data);
+
+            // 資安防護：阻擋已停權員工存取後台
+            if (data.status === 'suspended') {
+              await signOut(auth);
+              router.replace('/admin/login');
+              return;
+            }
+
+            setUserData({
+              ...data,
+              email: data.email || user.email || ''
+            });
+          } else {
+            await signOut(auth);
+            router.replace('/admin/login');
           }
         } catch (error) {
           console.error("讀取權限失敗:", error);
         }
       } else {
-        router.push('/admin/login');
+        router.replace('/admin/login');
       }
       setLoading(false);
     });
@@ -45,6 +69,8 @@ export default function AdminHub() {
 
   if (loading) return <div className="min-h-screen flex items-center justify-center text-[#D4AF37] bg-[#080808]">驗證安全權限中...</div>;
   if (!userData) return null;
+
+  const isBossTester = checkIsBossTestAccount(userData);
 
   return (
     <div className="bg-[#080808] min-h-screen text-gray-200 p-8 font-sans selection:bg-[#D4AF37] selection:text-black">
@@ -107,7 +133,7 @@ export default function AdminHub() {
             </div>
           )}
 
-          {/* 模組 3：CMS 管理 (Admin, Manager, Staff 可見 - 這裡修復了原先的重複代碼) */}
+          {/* 模組 3：CMS 管理 (Admin, Manager, Staff 可見) */}
           {['admin', 'manager', 'staff'].includes(userData.role) && (
             <div onClick={() => router.push('/admin/manage')} className="bg-[#121212] p-8 rounded-[32px] border border-white/5 hover:border-white/30 cursor-pointer transition-all group shadow-xl flex flex-col justify-between h-full">
               <div>
@@ -138,7 +164,7 @@ export default function AdminHub() {
             </div>
           )}
 
-          {/* 🟢 模組 5：全局審計日誌 (絕對機密：僅 Admin 可見) */}
+          {/* 模組 5：全局審計日誌 (絕對機密：僅 Admin 可見) */}
           {userData.role === 'admin' && (
             <div onClick={() => router.push('/admin/system-logs')} className="bg-[#121212] p-8 rounded-[32px] border border-white/5 hover:border-purple-500/50 cursor-pointer transition-all group shadow-xl flex flex-col justify-between h-full">
               <div>
@@ -148,6 +174,26 @@ export default function AdminHub() {
                 <h3 className="text-lg font-bold text-white mb-2">全局審計日誌</h3>
                 <p className="text-xs text-gray-500 leading-relaxed">
                   系統安全監控中心。追蹤所有單據修改、帳務異動與敏感操作軌跡。
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* 🔒 模組 6：客戶端頁面瀏覽（僅限指定單一 Boss 測試帳戶可見） */}
+          {isBossTester && (
+            <div onClick={() => router.push('/dashboard')} className="bg-gradient-to-br from-emerald-950/60 to-[#080808] p-8 rounded-[32px] border border-emerald-500/40 hover:border-emerald-400 cursor-pointer transition-all group shadow-[0_0_25px_rgba(16,185,129,0.12)] flex flex-col justify-between h-full">
+              <div>
+                <div className="w-16 h-16 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center mb-6 group-hover:scale-110 transition-transform">
+                  <i className="fa-solid fa-mobile-screen-button text-2xl text-emerald-400"></i>
+                </div>
+                <h3 className="text-lg font-bold text-white mb-2 flex items-center gap-2 flex-wrap">
+                  <span>客戶端頁面瀏覽</span>
+                  <span className="text-[9px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded uppercase tracking-widest">
+                    BOSS 測試
+                  </span>
+                </h3>
+                <p className="text-xs text-gray-400 leading-relaxed">
+                  測試用入口。直接進入客戶端介面，可切換檢視任意會員資料與消費紀錄顯示效果。
                 </p>
               </div>
             </div>
