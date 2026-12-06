@@ -10,21 +10,21 @@ import {
   updatePassword
 } from 'firebase/auth';
 import { 
-  collection, query, where, getDocs, doc, getDoc, setDoc, updateDoc, writeBatch
+  collection, query, where, getDocs, doc, getDoc, setDoc, updateDoc, writeBatch, limit
 } from 'firebase/firestore';
 import { Toaster, toast } from 'react-hot-toast';
 import Link from 'next/link';
 
-// 防止浮點數運算誤差的金額四捨五入工具
+// 防止浮點數運算誤差的金額四捨五入工具 (精確至小數點後兩位)
 const roundMoney = (val) => Math.round((Number(val) || 0) * 100) / 100;
 
 export default function LoginPage() {
   const router = useRouter();
   
-  // 使用 Ref 鎖定表單提交期間的狀態，防止 onAuthStateChanged 在帳號遷移中途觸發競態跳轉
+  // 使用 Ref 鎖定表單提交期間的狀態，防止 onAuthStateChanged 在帳號遷移/註冊中途觸發提前跳轉
   const isSubmittingRef = useRef(false);
 
-  const [step, setStep] = useState('login'); 
+  const [step, setStep] = useState('login'); // 'login' | 'forceChange' | 'register'
   const [loading, setLoading] = useState(false);
   const [pageLoading, setPageLoading] = useState(true);
 
@@ -53,6 +53,14 @@ export default function LoginPage() {
           const docSnap = await getDoc(doc(db, 'users', user.uid));
           if (docSnap.exists()) {
             const userData = docSnap.data();
+
+            if (userData.status === 'suspended') {
+              await auth.signOut();
+              toast.error("⚠️ 此帳戶已被停權，如有疑問請聯繫門市人員");
+              setLoading(false);
+              setPageLoading(false);
+              return;
+            }
             
             if (userData.isFirstLogin === true) {
               setStep('forceChange');
@@ -67,10 +75,10 @@ export default function LoginPage() {
               router.push('/dashboard'); 
             }
           } else {
-             setPageLoading(false);
+            setPageLoading(false);
           }
         } catch (error) {
-          console.error("資料讀取失敗", error);
+          console.error("資料讀取失敗:", error);
           setLoading(false);
           setPageLoading(false);
         }
@@ -95,7 +103,7 @@ export default function LoginPage() {
     const formattedPhoneForDB = `+${fullPhone}`;
     const virtualEmail = `${fullPhone}@trustsalon.com`;
 
-    // 涵蓋所有歷史可能存於 Firestore 的電話格式（最多 10 組以內，符合 Firestore 'in' 限制）
+    // 涵蓋所有歷史可能存於 Firestore 的電話格式（控制在 10 組內以符合 Firestore 'in' 限制）
     const phoneVariants = [...new Set([
       formattedPhoneForDB,
       fullPhone,
@@ -118,6 +126,7 @@ export default function LoginPage() {
     const toastId = toast.loading("安全驗證中...");
 
     try {
+      // 1. 優先嘗試標準 Firebase Auth 登入
       const userCredential = await signInWithEmailAndPassword(auth, virtualEmail, pin);
       const uid = userCredential.user.uid;
       const d = await getDoc(doc(db, 'users', uid));
@@ -137,29 +146,38 @@ export default function LoginPage() {
           router.push(['admin', 'manager', 'staff', 'reception'].includes(uData.role) ? '/admin' : '/dashboard');
         }
       } else {
-        // Auth 帳號已存在但無 users/{uid} 文件，導向 dashboard 交由自癒機制處理
+        // Auth 帳號已存在但尚無 users/{uid} 文件，導向 dashboard 交由自癒機制處理
         toast.success("登入成功！", { id: toastId });
         router.push('/dashboard');
       }
     } catch (error) {
+      // 2. 若 Auth 驗證未過，判斷是「門市預建舊客首次開通 (Lazy Migration)」、「輸錯密碼」或「全新註冊」
       if (
         error.code === 'auth/user-not-found' || 
         error.code === 'auth/invalid-credential' || 
         error.code === 'auth/invalid-login-credentials'
       ) {
         try {
+          // 強制帶入 limit(5)，配合 Firestore Security Rules 阻斷未授權整表爬蟲
           const q = query(
             collection(db, 'users'), 
-            where('phoneNumber', 'in', phoneVariants)
+            where('phoneNumber', 'in', phoneVariants),
+            limit(5)
           );
           const snap = await getDocs(q);
 
           if (!snap.empty) {
-            // 若在 users 表中找到同電話檔案，先區分「已綁定 Auth 但輸錯密碼」與「門市預建舊會員首次開通」
             const matchedDocs = snap.docs;
-            const alreadyMigratedDoc = matchedDocs.find(docItem => Boolean(docItem.data().migratedAt || docItem.data().email));
 
-            // 嘗試建立 Auth 帳號以判斷該 virtualEmail 是否早已註冊過（即單純輸錯密碼）
+            // 安全檢查：若舊檔已被停權，拒絕開通 Auth 憑證
+            const isAnySuspended = matchedDocs.some(docItem => docItem.data().status === 'suspended');
+            if (isAnySuspended) {
+              toast.error("⚠️ 此帳戶已被停權，請聯繫門市人員", { id: toastId });
+              return;
+            }
+
+            // 區分「已遷移綁定過 Auth 但打錯密碼」與「門市預建舊會員首次開通」
+            const alreadyMigratedDoc = matchedDocs.find(docItem => Boolean(docItem.data().migratedAt || docItem.data().email));
             const expectedTempPin = cleanPhone.slice(-6);
 
             if (alreadyMigratedDoc && pin !== expectedTempPin) {
@@ -172,12 +190,12 @@ export default function LoginPage() {
               return;
             }
 
+            // 嘗試建立 Auth 帳號；若回傳 email-already-in-use 代表此人早已開通過，單純是密碼打錯
             let newCred;
             try {
               newCred = await createUserWithEmailAndPassword(auth, virtualEmail, pin);
             } catch (createErr) {
               if (createErr.code === 'auth/email-already-in-use') {
-                // 代表此號碼早已開通過 Auth，剛才登入失敗單純是密碼打錯
                 toast.error("密碼錯誤，請重新輸入（此號碼已設定過專屬密碼）", { id: toastId });
                 return;
               }
@@ -186,12 +204,14 @@ export default function LoginPage() {
 
             const newUid = newCred.user.uid;
 
-            // 合併所有同電話舊檔資產（防止歷史重複檔案遺漏餘額與分店子錢包）
+            // 精準合併所有同電話舊檔資產（確保 T-Dollar、分店子錢包 branchBalances、積分與套票無損繼承）
             let mergedTDollar = 0;
             let mergedPoints = 0;
             let mergedTotalTopUp = 0;
             let mergedBranchBalances = {};
             let mergedPackages = {};
+            let bestDiscount = 1;
+            let bestTier = '基本會員 (Basic)';
             let baseData = {};
 
             matchedDocs.forEach((dItem, idx) => {
@@ -214,9 +234,16 @@ export default function LoginPage() {
               Object.entries(data.packageBalances || {}).forEach(([k, v]) => {
                 mergedPackages[k] = (mergedPackages[k] || 0) + Number(v || 0);
               });
+
+              if (Number(data.discount || 1) < bestDiscount) {
+                bestDiscount = Number(data.discount);
+                bestTier = data.tier || bestTier;
+              } else if (bestTier === '基本會員 (Basic)' && data.tier && data.tier !== '基本會員 (Basic)') {
+                bestTier = data.tier;
+              }
             });
 
-            // 1. 原子批次寫入新 UID 並刪除舊臨時檔，杜絕雙重餘額負債
+            // 原子批次寫入新 Auth UID 並刪除舊臨時 ID，徹底杜絕雙重餘額負債
             const migrateBatch = writeBatch(db);
             migrateBatch.set(doc(db, 'users', newUid), {
               ...baseData,
@@ -226,7 +253,10 @@ export default function LoginPage() {
               branchBalances: mergedBranchBalances,
               points: mergedPoints,
               totalTopUp: mergedTotalTopUp,
+              tier: bestTier,
+              discount: bestDiscount,
               packageBalances: mergedPackages,
+              status: 'active',
               role: baseData.role || 'member',
               isFirstLogin: true, 
               migratedAt: new Date().toISOString()
@@ -241,7 +271,7 @@ export default function LoginPage() {
             });
             await migrateBatch.commit();
 
-            // 2. 同步將舊臨時 ID 名下的歷史交易單歸戶至新 Auth UID（確保檢視紀錄與客端 History 完全對齊）
+            // 同步將舊臨時 ID 名下的歷史交易單歸戶至新 Auth UID（配合 Security Rules 僅更新 userId 欄位）
             try {
               for (const oldId of oldIds) {
                 const txSnap = await getDocs(query(collection(db, 'transactions'), where('userId', '==', oldId)));
@@ -260,12 +290,12 @@ export default function LoginPage() {
             toast.success("✅ 帳號安全升級成功！", { id: toastId });
             setStep('forceChange');
           } else {
-            // users 表完全查無此電話：帶領新客前往註冊流程
+            // users 表完全查無此電話：引導新客進入註冊步驟
             toast.dismiss(toastId);
             setStep('register');
           }
         } catch (migrationErr) {
-          console.error(migrationErr);
+          console.error("帳號遷移驗證錯誤:", migrationErr);
           toast.error("系統驗證異常，請確認網路或聯繫門市人員", { id: toastId });
         }
       } else if (error.code === 'auth/wrong-password') {
@@ -346,6 +376,7 @@ export default function LoginPage() {
 
     try {
       const newCred = await createUserWithEmailAndPassword(auth, virtualEmail, pin);
+      const defaultExpiry = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
       
       // 補齊完整會員結構欄位，與 POS / Finance 雙錢包架構完全對齊
       await setDoc(doc(db, 'users', newCred.user.uid), {
@@ -361,6 +392,7 @@ export default function LoginPage() {
         totalTopUp: 0,
         tier: '基本會員 (Basic)',
         discount: 1,
+        tDollarExpiry: defaultExpiry,
         packageBalances: {},
         branch: 'ALL',
         status: 'active',
@@ -425,7 +457,14 @@ export default function LoginPage() {
                       <option value="+886">+886</option>
                       <option value="+86">+86</option>
                     </select>
-                    <input type="tel" required value={phoneNumber} onChange={e => setPhoneNumber(e.target.value)} className="w-full bg-black border border-white/10 p-4 rounded-2xl text-white outline-none focus:border-[#D4AF37] transition-colors font-mono tracking-widest" placeholder="98765432" />
+                    <input 
+                      type="tel" 
+                      required 
+                      value={phoneNumber} 
+                      onChange={e => setPhoneNumber(e.target.value)} 
+                      className="w-full bg-black border border-white/10 p-4 rounded-2xl text-white outline-none focus:border-[#D4AF37] transition-colors font-mono tracking-widest" 
+                      placeholder="98765432" 
+                    />
                   </div>
                 </div>
 
