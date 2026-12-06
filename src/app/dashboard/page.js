@@ -3,14 +3,28 @@
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { doc, getDoc, setDoc, collection, query, where, getDocs, addDoc, writeBatch } from 'firebase/firestore'; 
+import { doc, getDoc, setDoc, updateDoc, collection, query, where, getDocs, addDoc, writeBatch } from 'firebase/firestore'; 
 import { auth, db } from '@/lib/firebase';
 import { QRCodeSVG } from 'qrcode.react';
 
 // 防止浮點數運算誤差的數值四捨五入工具
 const roundMoney = (val) => Math.round((Number(val) || 0) * 100) / 100;
 
-// 產生電話號碼比對變體（相容 +852 與無國碼格式）
+// 從資料庫檔案、Auth Phone 或 Email 別名 (如 master+92219772@gmail.com) 提取電話號碼
+const extractPhoneFromAuth = (authUser, userDocData = null) => {
+  if (userDocData?.phoneNumber) return String(userDocData.phoneNumber).trim();
+  if (authUser?.phoneNumber) return String(authUser.phoneNumber).trim();
+  const email = String(authUser?.email || '').trim();
+  if (email) {
+    const plusMatch = email.match(/\+([0-9]{8,15})@/);
+    if (plusMatch) return plusMatch[1];
+    const prefixMatch = email.match(/^([0-9]{8,15})@/);
+    if (prefixMatch) return prefixMatch[1];
+  }
+  return '';
+};
+
+// 產生電話號碼比對變體（相容 +852 與無國碼 8 位數格式）
 const getPhoneVariants = (rawPhone) => {
   const trimmed = String(rawPhone || '').trim();
   if (!trimmed) return { normalized: '', variants: [] };
@@ -24,6 +38,8 @@ const getPhoneVariants = (rawPhone) => {
 export default function DashboardPage() {
   const router = useRouter();
   const [user, setUser] = useState(null);
+  const [memberPhone, setMemberPhone] = useState('');
+  const [linkedUserIds, setLinkedUserIds] = useState([]);
   
   const [balance, setBalance] = useState(0);
   const [points, setPoints] = useState(0); 
@@ -59,160 +75,181 @@ export default function DashboardPage() {
         try {
           const userDocRef = doc(db, 'users', currentUser.uid);
           const userDocSnap = await getDoc(userDocRef);
+          const selfData = userDocSnap.exists() ? userDocSnap.data() : null;
 
-          if (userDocSnap.exists()) {
-            const userData = userDocSnap.data();
-            if (userData.status === 'suspended') {
+          // 提取真實電話號碼（支援 Email 別名登入解析）
+          const detectedPhone = extractPhoneFromAuth(currentUser, selfData);
+          const { normalized: normPhone, variants: phoneVars } = getPhoneVariants(detectedPhone);
+          const effectivePhone = normPhone || detectedPhone;
+          setMemberPhone(effectivePhone);
+
+          // 判斷當前 UID 檔案是否為先前因 phoneNumber=null 誤建的 $0 空殼檔
+          const isSelfEmptyShell = selfData &&
+            !selfData.phoneNumber &&
+            roundMoney(selfData.tDollarBalance || 0) === 0 &&
+            roundMoney(selfData.points || 0) === 0 &&
+            Object.keys(selfData.packageBalances || {}).length === 0;
+
+          // 搜尋同電話的門市既有會員檔案
+          let otherMemberDocs = [];
+          if (phoneVars.length > 0) {
+            try {
+              const dupQ = query(collection(db, 'users'), where('phoneNumber', 'in', phoneVars));
+              const dupSnap = await getDocs(dupQ);
+              otherMemberDocs = dupSnap.docs.filter(
+                d => d.id !== currentUser.uid && (d.data().role === 'member' || !d.data().role)
+              );
+            } catch (dupErr) {
+              console.warn("查詢關聯會員檔案受限:", dupErr);
+            }
+          }
+
+          const allRelatedIds = [currentUser.uid, ...otherMemberDocs.map(d => d.id)];
+          setLinkedUserIds(allRelatedIds);
+
+          // 情境 A：當前 UID 尚無檔案，或為 $0 空殼檔，且找到門市已建立的主檔 ➔ 執行原子合併認領
+          if ((!selfData || isSelfEmptyShell) && otherMemberDocs.length > 0) {
+            const defaultExpiry = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
+            let mergedTDollar = 0;
+            let mergedPoints = 0;
+            let mergedTotalTopUp = 0;
+            let mergedBranchBalances = {};
+            let mergedPackages = {};
+            let bestDiscount = 1;
+            let bestTier = '基本會員 (Basic)';
+            let chosenName = selfData?.name || '';
+            let chosenBranch = 'ALL';
+            let chosenNotes = selfData?.notes || '';
+            let earliestCreated = new Date().toISOString();
+            let isAnySuspended = selfData?.status === 'suspended';
+
+            otherMemberDocs.forEach(d => {
+              const data = d.data();
+              if (data.status === 'suspended') isAnySuspended = true;
+              mergedTDollar = roundMoney(mergedTDollar + Number(data.tDollarBalance || 0));
+              mergedPoints = roundMoney(mergedPoints + Number(data.points || 0));
+              mergedTotalTopUp = roundMoney(mergedTotalTopUp + Number(data.totalTopUp || 0));
+
+              if (data.branchBalances && Object.keys(data.branchBalances).length > 0) {
+                Object.entries(data.branchBalances).forEach(([b, v]) => {
+                  mergedBranchBalances[b] = roundMoney((mergedBranchBalances[b] || 0) + Number(v || 0));
+                });
+              } else if (Number(data.tDollarBalance || 0) > 0 && data.branch && data.branch !== 'ALL') {
+                mergedBranchBalances[data.branch] = roundMoney((mergedBranchBalances[data.branch] || 0) + Number(data.tDollarBalance || 0));
+              }
+
+              Object.entries(data.packageBalances || {}).forEach(([k, v]) => {
+                mergedPackages[k] = (mergedPackages[k] || 0) + Number(v || 0);
+              });
+
+              if (Number(data.discount || 1) < bestDiscount) {
+                bestDiscount = Number(data.discount);
+                bestTier = data.tier || bestTier;
+              } else if (bestTier === '基本會員 (Basic)' && data.tier && data.tier !== '基本會員 (Basic)') {
+                bestTier = data.tier;
+              }
+
+              if (!chosenName && data.name) chosenName = data.name;
+              if (chosenBranch === 'ALL' && data.branch && data.branch !== 'ALL') chosenBranch = data.branch;
+              if (data.notes) chosenNotes = chosenNotes ? `${chosenNotes}\n${data.notes}` : data.notes;
+              if (data.createdAt && data.createdAt < earliestCreated) earliestCreated = data.createdAt;
+            });
+
+            if (isAnySuspended) {
               alert("⚠️ 您的帳戶已被暫停使用。如有疑問請聯繫門市人員。");
               await signOut(auth);
               router.push('/login');
               return;
             }
-            setBalance(roundMoney(userData.tDollarBalance || 0));
-            setPoints(roundMoney(userData.points || 0)); 
-            setExpiryDate(userData.tDollarExpiry || null);
-            setTier(userData.tier || '基本會員 (Basic)');
-            setDiscount(Number(userData.discount) || 1);
-            setPackageBalances(userData.packageBalances || {});
-          } else {
-            // 首次手機 OTP 登入：自動搜尋門市是否已預先建立同電話會員檔案，若有則無損認領並合併資產，防止產生分身空帳號
-            const defaultExpiry = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
-            const { normalized: normPhone, variants: phoneVars } = getPhoneVariants(currentUser.phoneNumber);
-            let existingDocs = [];
 
-            if (phoneVars.length > 0) {
-              const dupQ = query(collection(db, 'users'), where('phoneNumber', 'in', phoneVars));
-              const dupSnap = await getDocs(dupQ);
-              existingDocs = dupSnap.docs.filter(d => d.id !== currentUser.uid && (d.data().role === 'member' || !d.data().role));
+            const claimedData = {
+              name: chosenName,
+              phoneNumber: effectivePhone,
+              email: currentUser.email || '',
+              tDollarBalance: mergedTDollar,
+              branchBalances: mergedBranchBalances,
+              points: mergedPoints,
+              totalTopUp: mergedTotalTopUp,
+              tier: bestTier,
+              discount: bestDiscount,
+              tDollarExpiry: defaultExpiry,
+              status: 'active',
+              createdAt: earliestCreated,
+              migratedAt: new Date().toISOString(),
+              role: 'member',
+              branch: chosenBranch,
+              notes: chosenNotes,
+              packageBalances: mergedPackages
+            };
+
+            try {
+              // writeBatch 具原子性：寫入新檔與刪除舊檔必定同時成功或同時取消，絕不產生雙重餘額負債
+              const claimBatch = writeBatch(db);
+              claimBatch.set(userDocRef, claimedData);
+              otherMemberDocs.forEach(oldDoc => {
+                claimBatch.delete(doc(db, 'users', oldDoc.id));
+              });
+              await claimBatch.commit();
+              setLinkedUserIds([currentUser.uid]);
+            } catch (claimErr) {
+              // 若 Security Rules 禁止客戶端刪除舊檔，不重複寫入餘額，僅在前端掛載顯示主檔真實數據
+              console.warn("自動合併受權限限制，改為唯讀掛載主檔資產:", claimErr);
             }
 
-            if (existingDocs.length > 0) {
-              let mergedTDollar = 0;
-              let mergedPoints = 0;
-              let mergedTotalTopUp = 0;
-              let mergedBranchBalances = {};
-              let mergedPackages = {};
-              let bestDiscount = 1;
-              let bestTier = '基本會員 (Basic)';
-              let chosenName = '';
-              let chosenBranch = 'ALL';
-              let chosenNotes = '';
-              let earliestCreated = new Date().toISOString();
-              let isAnySuspended = false;
-
-              existingDocs.forEach(d => {
-                const data = d.data();
-                if (data.status === 'suspended') isAnySuspended = true;
-                mergedTDollar = roundMoney(mergedTDollar + Number(data.tDollarBalance || 0));
-                mergedPoints = roundMoney(mergedPoints + Number(data.points || 0));
-                mergedTotalTopUp = roundMoney(mergedTotalTopUp + Number(data.totalTopUp || 0));
-
-                if (data.branchBalances && Object.keys(data.branchBalances).length > 0) {
-                  Object.entries(data.branchBalances).forEach(([b, v]) => {
-                    mergedBranchBalances[b] = roundMoney((mergedBranchBalances[b] || 0) + Number(v || 0));
-                  });
-                } else if (Number(data.tDollarBalance || 0) > 0 && data.branch && data.branch !== 'ALL') {
-                  mergedBranchBalances[data.branch] = roundMoney((mergedBranchBalances[data.branch] || 0) + Number(data.tDollarBalance || 0));
-                }
-
-                Object.entries(data.packageBalances || {}).forEach(([k, v]) => {
-                  mergedPackages[k] = (mergedPackages[k] || 0) + Number(v || 0);
-                });
-
-                if (Number(data.discount || 1) < bestDiscount) {
-                  bestDiscount = Number(data.discount);
-                  bestTier = data.tier || bestTier;
-                } else if (bestTier === '基本會員 (Basic)' && data.tier && data.tier !== '基本會員 (Basic)') {
-                  bestTier = data.tier;
-                }
-
-                if (!chosenName && data.name) chosenName = data.name;
-                if (chosenBranch === 'ALL' && data.branch && data.branch !== 'ALL') chosenBranch = data.branch;
-                if (data.notes) chosenNotes = chosenNotes ? `${chosenNotes}\n${data.notes}` : data.notes;
-                if (data.createdAt && data.createdAt < earliestCreated) earliestCreated = data.createdAt;
-              });
-
-              if (isAnySuspended) {
-                alert("⚠️ 您的帳戶已被暫停使用。如有疑問請聯繫門市人員。");
-                await signOut(auth);
-                router.push('/login');
-                return;
-              }
-
-              const claimedData = {
-                name: chosenName,
-                phoneNumber: normPhone || currentUser.phoneNumber,
-                tDollarBalance: mergedTDollar,
-                branchBalances: mergedBranchBalances,
-                points: mergedPoints,
-                totalTopUp: mergedTotalTopUp,
-                tier: bestTier,
-                discount: bestDiscount,
-                tDollarExpiry: defaultExpiry,
-                status: 'active',
-                createdAt: earliestCreated,
-                migratedAt: new Date().toISOString(),
-                role: 'member',
-                branch: chosenBranch,
-                notes: chosenNotes,
-                packageBalances: mergedPackages
-              };
-
+            setBalance(mergedTDollar);
+            setPoints(mergedPoints);
+            setExpiryDate(defaultExpiry);
+            setTier(bestTier);
+            setDiscount(bestDiscount);
+            setPackageBalances(mergedPackages);
+          } 
+          // 情境 B：當前 UID 檔案已正常存在
+          else if (selfData) {
+            if (selfData.status === 'suspended') {
+              alert("⚠️ 您的帳戶已被暫停使用。如有疑問請聯繫門市人員。");
+              await signOut(auth);
+              router.push('/login');
+              return;
+            }
+            // 若舊檔缺少 phoneNumber 但已從 Email 解析出來，自動補齊電話欄位
+            if (!selfData.phoneNumber && effectivePhone) {
               try {
-                // 原子批次寫入：建立正式 UID 檔案並移除門市舊臨時 ID 檔案
-                const claimBatch = writeBatch(db);
-                claimBatch.set(userDocRef, claimedData);
-                existingDocs.forEach(oldDoc => {
-                  claimBatch.delete(doc(db, 'users', oldDoc.id));
-                });
-                await claimBatch.commit();
-
-                // 順便將舊臨時 ID 名下的交易單 userId 歸戶至正式 UID（不阻塞畫面，若權限受限則略過，查詢層亦有電話雙重索引兜底）
-                for (const oldDoc of existingDocs) {
-                  const oldTxSnap = await getDocs(query(collection(db, 'transactions'), where('userId', '==', oldDoc.id)));
-                  if (!oldTxSnap.empty && oldTxSnap.size <= 450) {
-                    const txBatch = writeBatch(db);
-                    oldTxSnap.docs.forEach(tDoc => {
-                      txBatch.update(doc(db, 'transactions', tDoc.id), { userId: currentUser.uid });
-                    });
-                    await txBatch.commit();
-                  }
-                }
-              } catch (claimErr) {
-                // 若 Firestore Rules 限制客戶端 delete，至少確保當前 UID 成功寫入合併後資產
-                console.warn("舊檔清理受權限限制，改為單獨寫入正式檔案:", claimErr);
-                await setDoc(userDocRef, claimedData, { merge: true });
-              }
-
-              setBalance(mergedTDollar);
-              setPoints(mergedPoints);
-              setExpiryDate(defaultExpiry);
-              setTier(bestTier);
-              setDiscount(bestDiscount);
-              setPackageBalances(mergedPackages);
-            } else {
-              await setDoc(userDocRef, {
-                phoneNumber: normPhone || currentUser.phoneNumber,
-                tDollarBalance: 0, 
-                branchBalances: {},
-                points: 0,
-                totalTopUp: 0,     
-                tier: '基本會員 (Basic)',
-                discount: 1,
-                tDollarExpiry: defaultExpiry,
-                status: 'active',
-                createdAt: new Date().toISOString(),
-                role: 'member',
-                branch: 'ALL',
-                packageBalances: {} 
-              });
-              setBalance(0);
-              setPoints(0);
-              setExpiryDate(defaultExpiry);
+                await updateDoc(userDocRef, { phoneNumber: effectivePhone });
+              } catch (e) {}
             }
+            setBalance(roundMoney(selfData.tDollarBalance || 0));
+            setPoints(roundMoney(selfData.points || 0)); 
+            setExpiryDate(selfData.tDollarExpiry || null);
+            setTier(selfData.tier || '基本會員 (Basic)');
+            setDiscount(Number(selfData.discount) || 1);
+            setPackageBalances(selfData.packageBalances || {});
+          } 
+          // 情境 C：全新註冊會員（無任何既有檔案）
+          else {
+            const defaultExpiry = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
+            await setDoc(userDocRef, {
+              phoneNumber: effectivePhone,
+              email: currentUser.email || '',
+              tDollarBalance: 0, 
+              branchBalances: {},
+              points: 0,
+              totalTopUp: 0,     
+              tier: '基本會員 (Basic)',
+              discount: 1,
+              tDollarExpiry: defaultExpiry,
+              status: 'active',
+              createdAt: new Date().toISOString(),
+              role: 'member',
+              branch: 'ALL',
+              packageBalances: {} 
+            });
+            setBalance(0);
+            setPoints(0);
+            setExpiryDate(defaultExpiry);
           }
+
           fetchBookingData();
-          fetchMyAppointments(currentUser.phoneNumber);
+          fetchMyAppointments(effectivePhone);
         } catch (error) { console.error("資料庫錯誤:", error); }
       } else {
         router.push('/login');
@@ -243,14 +280,18 @@ export default function DashboardPage() {
 
   const fetchMyAppointments = async (phone) => {
     if (!phone) return;
-    const today = new Date().toISOString().split('T')[0];
-    const { variants } = getPhoneVariants(phone);
-    const q = variants.length > 0
-      ? query(collection(db, 'appointments'), where('phoneNumber', 'in', variants), where('status', '==', 'pending'))
-      : query(collection(db, 'appointments'), where('phoneNumber', '==', phone), where('status', '==', 'pending'));
-    const snap = await getDocs(q);
-    const upcoming = snap.docs.map(d => ({id: d.id, ...d.data()})).filter(app => app.date >= today).sort((a,b) => a.date.localeCompare(b.date));
-    setMyAppointments(upcoming);
+    try {
+      const today = new Date().toISOString().split('T')[0];
+      const { variants } = getPhoneVariants(phone);
+      const q = variants.length > 0
+        ? query(collection(db, 'appointments'), where('phoneNumber', 'in', variants), where('status', '==', 'pending'))
+        : query(collection(db, 'appointments'), where('phoneNumber', '==', phone), where('status', '==', 'pending'));
+      const snap = await getDocs(q);
+      const upcoming = snap.docs.map(d => ({id: d.id, ...d.data()})).filter(app => app.date >= today).sort((a,b) => a.date.localeCompare(b.date));
+      setMyAppointments(upcoming);
+    } catch (e) {
+      console.warn("讀取預約紀錄受限:", e);
+    }
   };
 
   useEffect(() => {
@@ -279,10 +320,11 @@ export default function DashboardPage() {
     }
     setBookingLoading(true);
     try {
-      const { normalized } = getPhoneVariants(user.phoneNumber);
+      const phoneToSave = memberPhone || extractPhoneFromAuth(user);
+      const { normalized } = getPhoneVariants(phoneToSave);
       await addDoc(collection(db, "appointments"), {
         userId: user.uid, 
-        phoneNumber: normalized || user.phoneNumber, 
+        phoneNumber: normalized || phoneToSave, 
         ...bookingForm,
         status: "pending", 
         createdAt: new Date().toISOString()
@@ -290,7 +332,7 @@ export default function DashboardPage() {
       alert(`📅 預約成功！\n期待在 ${bookingForm.date} ${bookingForm.time} 於【${bookingForm.branch}】為您服務。`);
       setShowBooking(false);
       setBookingForm({ branch: '', date: '', time: '', stylist: '', service: '' });
-      fetchMyAppointments(user.phoneNumber);
+      fetchMyAppointments(normalized || phoneToSave);
     } catch (error) { alert("預約失敗，請稍後再試"); } finally { setBookingLoading(false); }
   };
 
@@ -303,23 +345,36 @@ export default function DashboardPage() {
     alert(`【兌換提示】\n請向店員出示此畫面以兌換「${item.name}」。\n(實際扣點功能將由店員 POS 機操作)`);
   };
 
-  // 雙重索引查詢 (userId + 電話變體去重)，並過濾掉內部助手獎金紀錄
+  // 使用 Promise.allSettled 進行多鍵值容錯查詢，避免單一條件權限受阻導致整頁空白
   const loadHistory = async () => {
     setShowHistory(true);
     try {
-      const queries = [
-        getDocs(query(collection(db, 'transactions'), where('userId', '==', user.uid)))
-      ];
-      if (user?.phoneNumber) {
-        const { variants } = getPhoneVariants(user.phoneNumber);
+      const queryTasks = [];
+      const idsToSearch = linkedUserIds.length > 0 ? linkedUserIds : (user?.uid ? [user.uid] : []);
+      idsToSearch.forEach(id => {
+        queryTasks.push(getDocs(query(collection(db, 'transactions'), where('userId', '==', id))));
+      });
+
+      const targetPhone = memberPhone || extractPhoneFromAuth(user);
+      if (targetPhone) {
+        const { variants } = getPhoneVariants(targetPhone);
         variants.forEach(p => {
-          queries.push(getDocs(query(collection(db, 'transactions'), where('phoneNumber', '==', p))));
+          queryTasks.push(getDocs(query(collection(db, 'transactions'), where('phoneNumber', '==', p))));
         });
       }
-      const snaps = await Promise.all(queries);
-      const txMap = new Map();
-      snaps.forEach(s => s.docs.forEach(d => txMap.set(d.id, { id: d.id, ...d.data() })));
 
+      const results = await Promise.allSettled(queryTasks);
+      const txMap = new Map();
+
+      results.forEach((res) => {
+        if (res.status === 'fulfilled') {
+          res.value.docs.forEach(d => txMap.set(d.id, { id: d.id, ...d.data() }));
+        } else {
+          console.warn("[Dashboard History] 部分查詢條件被規則攔截:", res.reason?.message || res.reason);
+        }
+      });
+
+      // 過濾掉內部助手獎金紀錄 (assistant_bonus / 助手服務)
       const txData = Array.from(txMap.values())
         .filter(tx => tx.type !== 'assistant_bonus' && tx.service !== '助手服務')
         .sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
@@ -366,7 +421,7 @@ export default function DashboardPage() {
           <div className="flex justify-between items-start mb-6 relative z-10">
             <div>
               <p className="text-[10px] text-[#D4AF37] uppercase tracking-[0.3em] mb-1 font-bold">Member ID</p>
-              <h2 className="text-xl font-bold text-white tracking-widest">{user?.phoneNumber}</h2>
+              <h2 className="text-xl font-bold text-white tracking-widest">{memberPhone || user?.phoneNumber || 'VIP MEMBER'}</h2>
             </div>
             <div className="text-right">
               <span className="bg-[#D4AF37] text-black px-3 py-1 rounded-full text-[10px] font-black tracking-widest uppercase shadow-lg">
@@ -616,8 +671,8 @@ export default function DashboardPage() {
       {showQRModal && (
         <div className="fixed inset-0 bg-black/95 z-[100] flex flex-col justify-center items-center backdrop-blur-md p-8" onClick={() => setShowQRModal(false)}>
           <div className="bg-white p-8 rounded-[40px] flex flex-col items-center shadow-[0_0_60px_rgba(255,255,255,0.15)]" onClick={e => e.stopPropagation()}>
-            <QRCodeSVG value={user?.phoneNumber} size={220} bgColor={"#ffffff"} fgColor={"#000000"} level={"H"} />
-            <div className="mt-6 text-black font-black text-2xl tracking-[0.2em]">{user?.phoneNumber}</div>
+            <QRCodeSVG value={memberPhone || user?.phoneNumber || user?.uid || ''} size={220} bgColor={"#ffffff"} fgColor={"#000000"} level={"H"} />
+            <div className="mt-6 text-black font-black text-2xl tracking-[0.2em]">{memberPhone || user?.phoneNumber || ''}</div>
             <p className="text-[10px] font-bold text-gray-400 mt-2 uppercase tracking-widest">出示此條碼結帳扣款</p>
           </div>
         </div>
